@@ -5,3 +5,4 @@ demo-output/
 *.log
 .env
 .env.*
+docs/

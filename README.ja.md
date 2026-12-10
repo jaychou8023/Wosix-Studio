@@ -1,6 +1,6 @@
 <div align="center">
 
-![Wosix Studio 2.0 Hero Banner](./docs/assets/wosix-promo-hero.png)
+![Wosix Studio 2.0 Hero Banner](./assets/wosix-promo-hero.png)
 
 # Wosix Studio 2.0
 
@@ -22,13 +22,13 @@
 
 ## 実際の画面プレビュー
 
-![Wosix Studio 2.0 実画面](./docs/assets/wosix-studio-real-ui.jpg)
+![Wosix Studio 2.0 実画面](./assets/wosix-studio-real-ui.jpg)
 
 ---
 
 ## 主な機能
 
-![Wosix Studio 2.0 主な機能](./docs/assets/wosix-promo-features.png)
+![Wosix Studio 2.0 主な機能](./assets/wosix-promo-features.png)
 
 | モジュール | 特徴 |
 | --- | --- |
@@ -71,7 +71,7 @@ npm run build
 Issue・PR の投稿、または WeChat QR コードより製品交流・機能要望をお寄せください（備考欄に **Wosix** とご記入ください）：
 
 <div align="center">
-  <img src="./docs/assets/community-qr.png" width="200" alt="Wosix Studio Community QR" />
+  <img src="./assets/community-qr.png" width="200" alt="Wosix Studio Community QR" />
   <p>WeChat · 製品交流・機能リクエスト（備考：<b>Wosix</b>）</p>
 </div>
 

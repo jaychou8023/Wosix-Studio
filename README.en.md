@@ -1,6 +1,6 @@
 <div align="center">
 
-![Wosix Studio 2.0 Hero Banner](./docs/assets/wosix-promo-hero.png)
+![Wosix Studio 2.0 Hero Banner](./assets/wosix-promo-hero.png)
 
 # Wosix Studio 2.0
 
@@ -37,13 +37,13 @@ Recording polished web product demos usually suffers from three major pain point
 
 ## Live UI Preview
 
-![Wosix Studio 2.0 Live UI](./docs/assets/wosix-studio-real-ui.jpg)
+![Wosix Studio 2.0 Live UI](./assets/wosix-studio-real-ui.jpg)
 
 ---
 
 ## Core Features
 
-![Wosix Studio 2.0 Core Features](./docs/assets/wosix-promo-features.png)
+![Wosix Studio 2.0 Core Features](./assets/wosix-promo-features.png)
 
 | Module | Highlights |
 | --- | --- |
@@ -86,7 +86,7 @@ npm run build
 Welcome to open Issues, submit PRs, or scan the WeChat QR code for product discussions & feature requests (please note **Wosix**):
 
 <div align="center">
-  <img src="./docs/assets/community-qr.png" width="200" alt="Wosix Studio Community QR" />
+  <img src="./assets/community-qr.png" width="200" alt="Wosix Studio Community QR" />
   <p>WeChat · Product Discussion & Feature Requests (Note: <b>Wosix</b>)</p>
 </div>
 

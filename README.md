@@ -1,6 +1,6 @@
 <div align="center">
 
-![Wosix Studio 2.0 Hero Banner](./docs/assets/wosix-promo-hero.png)
+![Wosix Studio 2.0 Hero Banner](./assets/wosix-promo-hero.png)
 
 # Wosix Studio 2.0
 
@@ -39,7 +39,7 @@
 
 ## 真实界面预览（Wosix Studio 2.0）
 
-![Wosix Studio 2.0 真实界面截图](./docs/assets/wosix-studio-real-ui.jpg)
+![Wosix Studio 2.0 真实界面截图](./assets/wosix-studio-real-ui.jpg)
 
 > 上图为 **Wosix Studio 2.0** 实际运行截图：极简 44px 顶栏 + 左侧 AI 精剪/配音/镜头/字幕/打码/包装抽屉 + 中心电影感悬浮舞台（含矢量鼠标轨迹与步骤字幕）+ 底部胶片缩略图多轨时间轴 + 右侧画布/动效/光标检查器。
 
@@ -47,7 +47,7 @@
 
 ## 核心特性
 
-![Wosix Studio 2.0 核心特性一览](./docs/assets/wosix-promo-features.png)
+![Wosix Studio 2.0 核心特性一览](./assets/wosix-promo-features.png)
 
 | 能力模块 | 亮点说明 |
 | --- | --- |
@@ -176,7 +176,7 @@ npm run build       # 构建生产级 Chrome MV3 插件到 dist/
 欢迎提交 Issue、Pull Request，或扫码加入产品交流（备注 **Wosix** 即可）：
 
 <div align="center">
-  <img src="./docs/assets/community-qr.png" width="200" alt="Wosix Studio 产品交流二维码" />
+  <img src="./assets/community-qr.png" width="200" alt="Wosix Studio 产品交流二维码" />
   <p>微信扫码 · 产品使用交流 / 新功能需求提交（请备注 <b>Wosix</b>）</p>
 </div>
 

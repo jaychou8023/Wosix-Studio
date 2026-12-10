@@ -1,6 +1,6 @@
 <div align="center">
 
-![Wosix Studio 2.0 Hero Banner](./docs/assets/wosix-promo-hero.png)
+![Wosix Studio 2.0 Hero Banner](./assets/wosix-promo-hero.png)
 
 # Wosix Studio 2.0
 
@@ -22,13 +22,13 @@
 
 ## 실제 화면 미리보기
 
-![Wosix Studio 2.0 실제 화면](./docs/assets/wosix-studio-real-ui.jpg)
+![Wosix Studio 2.0 실제 화면](./assets/wosix-studio-real-ui.jpg)
 
 ---
 
 ## 핵심 기능
 
-![Wosix Studio 2.0 핵심 기능](./docs/assets/wosix-promo-features.png)
+![Wosix Studio 2.0 핵심 기능](./assets/wosix-promo-features.png)
 
 | 모듈 | 주요 특징 |
 | --- | --- |
@@ -71,7 +71,7 @@ npm run build
 Issue·PR 제출 또는 아래 WeChat QR 코드로 제품 교류 및 기능 제안에 참여해 주세요 (메모에 **Wosix** 입력):
 
 <div align="center">
-  <img src="./docs/assets/community-qr.png" width="200" alt="Wosix Studio Community QR" />
+  <img src="./assets/community-qr.png" width="200" alt="Wosix Studio Community QR" />
   <p>WeChat · 제품 교류 및 기능 요청 (메모: <b>Wosix</b>)</p>
 </div>
 
