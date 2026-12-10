@@ -3,6 +3,26 @@ import type { FocusOptions, InteractionEvent, NormRect } from '../shared/types';
 const SOURCE_MAIN = 'EGO_RECORDER_MAIN';
 const SOURCE_BRIDGE = 'EGO_RECORDER_BRIDGE';
 
+const ALLOWED_PAGE_ACTIONS = new Set([
+  'getStatus',
+  'configure',
+  'start',
+  'pause',
+  'resume',
+  'stop',
+  'focus',
+  'resetZoom',
+  'caption',
+  'mark',
+  'getTimeline',
+  'exportVideo',
+  'exportGif',
+  'openStudio',
+]);
+
+const SENSITIVE_ATTR_RE =
+  /password|passwd|pwd|secret|token|apikey|api_key|access_key|private|cvv|cvc|ssn|credit|card-number|one-time-code/i;
+
 let eventCounter = 0;
 let lastClickAt = 0;
 let lastInputAt = 0;
@@ -13,9 +33,6 @@ function clamp01(v: number): number {
   return Math.min(1, Math.max(0, v));
 }
 
-/**
- * Use clientWidth / clientHeight to exclude scrollbars and match exact visible viewport.
- */
 function getViewportSize(): { vw: number; vh: number } {
   return {
     vw: Math.max(1, document.documentElement.clientWidth || window.innerWidth || 1),
@@ -34,9 +51,25 @@ function toNormRect(rect: DOMRect): NormRect {
 }
 
 /**
- * For inputs wrapped in a compact visual container (e.g. search input with icon/clear button),
- * expand rect to the visible container border if height difference <= 10px.
+ * Detects password, OTP, credit-card, API-key, or explicitly marked private elements (P0-2).
  */
+function isSensitiveElement(el: Element | null): boolean {
+  if (!el) return false;
+  if (el.closest('[data-ego-private], [data-wosix-private]')) return true;
+  if (el instanceof HTMLInputElement) {
+    if (el.type === 'password') return true;
+    const ac = el.getAttribute('autocomplete') || '';
+    if (SENSITIVE_ATTR_RE.test(ac)) return true;
+    const nameId = `${el.name || ''} ${el.id || ''} ${el.placeholder || ''} ${el.getAttribute('aria-label') || ''}`;
+    if (SENSITIVE_ATTR_RE.test(nameId)) return true;
+  }
+  if (el instanceof HTMLTextAreaElement) {
+    const nameId = `${el.name || ''} ${el.id || ''} ${el.placeholder || ''}`;
+    if (SENSITIVE_ATTR_RE.test(nameId)) return true;
+  }
+  return false;
+}
+
 function getInputVisualRect(el: HTMLElement): DOMRect {
   const rect = el.getBoundingClientRect();
   const parent = el.parentElement;
@@ -51,7 +84,9 @@ function getInputVisualRect(el: HTMLElement): DOMRect {
     const hasVisualFrame =
       parseFloat(style.borderTopWidth) > 0 ||
       parseFloat(style.borderBottomWidth) > 0 ||
-      (style.backgroundColor && style.backgroundColor !== 'rgba(0, 0, 0, 0)' && style.backgroundColor !== 'transparent');
+      (style.backgroundColor &&
+        style.backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+        style.backgroundColor !== 'transparent');
     if (hasVisualFrame) {
       return pRect;
     }
@@ -61,6 +96,7 @@ function getInputVisualRect(el: HTMLElement): DOMRect {
 
 function describeElement(el: Element | null): string {
   if (!el) return '';
+  if (isSensitiveElement(el)) return '[敏感输入]';
   const htmlEl = el as HTMLElement;
   const aria = el.getAttribute('aria-label')?.trim();
   if (aria) return aria.slice(0, 60);
@@ -104,17 +140,19 @@ function resolveFocusTarget(
     const rect = isInput ? getInputVisualRect(el) : el.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) return null;
     const normRect = toNormRect(rect);
+    const sensitive = isSensitiveElement(el);
     return {
       type: 'ai_focus',
       normX: clamp01(normRect.x + normRect.width / 2),
       normY: clamp01(normRect.y + normRect.height / 2),
       normRect: opts?.showRing === false ? undefined : normRect,
-      label: opts?.label ?? describeElement(el),
+      label: sensitive ? '[敏感输入]' : opts?.label ?? describeElement(el),
       zoom: opts?.zoom,
       durationMs: opts?.durationMs,
       selector: target,
       viewportWidth: vw,
       viewportHeight: vh,
+      sensitive,
     };
   }
 
@@ -135,7 +173,7 @@ function resolveFocusTarget(
   return null;
 }
 
-// 1. Bridge MAIN <-> Background
+// 1. Bridge MAIN <-> Background with strict action allowlist and same-origin targetOrigin (P0-1)
 window.addEventListener('message', async (event: MessageEvent) => {
   if (event.source !== window || !event.data || event.data.source !== SOURCE_MAIN) {
     return;
@@ -146,6 +184,21 @@ window.addEventListener('message', async (event: MessageEvent) => {
     action: string;
     payload?: Record<string, unknown>;
   };
+
+  const replyOrigin =
+    window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
+
+  if (typeof requestId !== 'string' || !ALLOWED_PAGE_ACTIONS.has(action)) {
+    window.postMessage(
+      {
+        source: SOURCE_BRIDGE,
+        requestId,
+        response: { ok: false, state: 'idle', error: `Unsupported action: ${String(action)}` },
+      },
+      replyOrigin
+    );
+    return;
+  }
 
   try {
     let response: unknown;
@@ -174,7 +227,7 @@ window.addEventListener('message', async (event: MessageEvent) => {
       });
     }
 
-    window.postMessage({ source: SOURCE_BRIDGE, requestId, response }, '*');
+    window.postMessage({ source: SOURCE_BRIDGE, requestId, response }, replyOrigin);
   } catch (err) {
     window.postMessage(
       {
@@ -182,7 +235,7 @@ window.addEventListener('message', async (event: MessageEvent) => {
         requestId,
         error: err instanceof Error ? err.message : String(err),
       },
-      '*'
+      replyOrigin
     );
   }
 });
@@ -203,7 +256,7 @@ function handlePointerMove(e: MouseEvent | PointerEvent): void {
 document.addEventListener('pointermove', handlePointerMove, { capture: true, passive: true });
 document.addEventListener('mousemove', handlePointerMove, { capture: true, passive: true });
 
-// 3. Smart DOM Interaction Detectors (read-only, zero DOM mutations)
+// 3. Smart DOM Interaction Detectors (read-only, privacy-redacted)
 function handleClickLike(e: MouseEvent | PointerEvent): void {
   const now = Date.now();
   if (now - lastClickAt < 120) return;
@@ -211,6 +264,7 @@ function handleClickLike(e: MouseEvent | PointerEvent): void {
 
   const { vw, vh } = getViewportSize();
   const target = e.target as Element | null;
+  const sensitive = isSensitiveElement(target);
   let normX = clamp01(e.clientX / vw);
   let normY = clamp01(e.clientY / vh);
   let normRect: NormRect | undefined;
@@ -232,6 +286,7 @@ function handleClickLike(e: MouseEvent | PointerEvent): void {
     normY,
     normRect,
     label: describeElement(target),
+    sensitive,
   });
 }
 
@@ -252,12 +307,15 @@ function handleInputFocus(e: Event): void {
   const rect = getInputVisualRect(target);
   if (rect.width === 0 && rect.height === 0) return;
   const normRect = toNormRect(rect);
+  const sensitive = isSensitiveElement(target);
+
   sendInteraction({
     type: 'input',
     normX: clamp01(normRect.x + normRect.width / 2),
     normY: clamp01(normRect.y + normRect.height / 2),
     normRect,
     label: describeElement(target),
+    sensitive,
   });
 }
 
@@ -272,8 +330,10 @@ document.addEventListener(
     const rect = target.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) return;
     const normRect = toNormRect(rect);
-    const selectedText =
-      target instanceof HTMLSelectElement && target.selectedOptions[0]
+    const sensitive = isSensitiveElement(target);
+    const selectedText = sensitive
+      ? '[敏感选择]'
+      : target instanceof HTMLSelectElement && target.selectedOptions[0]
         ? target.selectedOptions[0].textContent?.trim()
         : target.value;
     sendInteraction({
@@ -282,6 +342,7 @@ document.addEventListener(
       normY: clamp01(normRect.y + normRect.height / 2),
       normRect,
       label: selectedText ? `Select: ${selectedText.slice(0, 40)}` : describeElement(target),
+      sensitive,
     });
   },
   true
@@ -291,11 +352,18 @@ let selectionTimer: number | null = null;
 document.addEventListener('selectionchange', () => {
   if (selectionTimer !== null) window.clearTimeout(selectionTimer);
   selectionTimer = window.setTimeout(() => {
+    if (isSensitiveElement(document.activeElement)) {
+      return;
+    }
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
       lastSelectionText = '';
       return;
     }
+    const anchorEl =
+      sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode?.parentElement ?? null;
+    if (isSensitiveElement(anchorEl)) return;
+
     const text = sel.toString().trim();
     if (text.length < 2 || text === lastSelectionText) return;
     lastSelectionText = text;

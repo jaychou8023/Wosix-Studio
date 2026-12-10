@@ -1,53 +1,42 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Download,
   FileCode2,
   Film,
   Grid,
   Redo2,
+  RotateCcw,
   Sparkles,
   Undo2,
   Video,
 } from 'lucide-react';
 import {
-  addPrivacyBlur,
   applyIdleSpanDecision,
-  applyProjectPatch,
   autoGenerateCaptions,
   autoPolishZooms,
-  autoTrimIdle,
   DetectedIdleSpan,
   detectIdleSpans,
   parseNaturalLanguageCommand,
-  ProjectPatch,
 } from '../core/ai-editor-ops';
 import {
+  clearAllRecordings,
+  deleteDraftSession,
   deleteRecordingSession,
   getRecordingSession,
+  getStorageQuotaInfo,
+  listDraftSessions,
   listRecordingSessions,
-  loadTtsConfig,
-  saveAudioBlob,
-  saveRecordingSession,
-  saveTtsConfig,
-  updateRecordingSessionProject,
+  recoverDraftSession,
+  updateRecordingSessionTitle,
 } from '../core/storage';
-import { AudioTrackMixer } from '../core/audio-mixer';
-import { listVoices, synthesizeSpeech } from '../core/tts-client';
-import { exportProjectToGif, exportProjectToVideo } from '../core/video-exporter';
 import {
   AnnotationItem,
-  AudioClip,
   createInitialEditProject,
-  EditProject,
-  HistoryStack,
   splitClipAtOutputTime,
   TimelineMapper,
-  TtsConfig,
 } from '../shared/edit-project';
 import {
-  DEFAULT_GIF_OPTIONS,
-  GifExportOptions,
-  NormRect,
+  DraftSessionMeta,
   RecordingSessionMeta,
   RecordingSessionRecord,
 } from '../shared/types';
@@ -56,65 +45,36 @@ import { InspectorPanel } from './components/InspectorPanel';
 import { LeftRailDrawer, RailTab } from './components/LeftRailDrawer';
 import { MultiTrackTimeline, StudioSelection } from './components/MultiTrackTimeline';
 import { StageCanvas, StageToolMode } from './components/StageCanvas';
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
+import { useAiStudioBridge } from './hooks/useAiStudioBridge';
+import {
+  ExportMaxWidth,
+  formatBytes,
+  triggerBrowserDownload,
+  useExportController,
+} from './hooks/useExportController';
+import { useProjectHistory } from './hooks/useProjectHistory';
+import { useTimelinePlayback } from './hooks/useTimelinePlayback';
 
 export const StudioApp: React.FC = () => {
   const [sessions, setSessions] = useState<RecordingSessionMeta[]>([]);
+  const [drafts, setDrafts] = useState<DraftSessionMeta[]>([]);
+  const [storageSummary, setStorageSummary] = useState<string | null>(null);
   const [activeSession, setActiveSession] = useState<RecordingSessionRecord | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
-  const [project, setProject] = useState<EditProject | null>(null);
 
   const [railTab, setRailTab] = useState<RailTab | null>('ai');
   const [selection, setSelection] = useState<StudioSelection>(null);
   const [toolMode, setToolMode] = useState<StageToolMode>('select');
-  const [outputTimeMs, setOutputTimeMs] = useState<number>(0);
-  const [isPlaying, setIsPlaying] = useState<boolean>(false);
-
   const [pendingIdleSpans, setPendingIdleSpans] = useState<DetectedIdleSpan[]>([]);
-  const [undoLabels, setUndoLabels] = useState<string[]>([]);
-  const [redoLabels, setRedoLabels] = useState<string[]>([]);
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
-
   const [showExportPopover, setShowExportPopover] = useState(false);
   const [showCherryPickModal, setShowCherryPickModal] = useState(false);
-
-  const [exporting, setExporting] = useState(false);
-  const [exportProgress, setExportProgress] = useState(0);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [gifPreviewUrl, setGifPreviewUrl] = useState<string | null>(null);
-  const [gifSizeBytes, setGifSizeBytes] = useState<number>(0);
 
-  const historyRef = useRef<HistoryStack<EditProject> | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const audioMixerRef = useRef<AudioTrackMixer | null>(null);
-  const playLoopRef = useRef<number>(0);
   const toastTimerRef = useRef<number>(0);
-
-  useEffect(() => {
-    const mixer = new AudioTrackMixer();
-    audioMixerRef.current = mixer;
-    return () => {
-      mixer.dispose();
-      audioMixerRef.current = null;
-    };
-  }, []);
-
-  useEffect(() => {
-    const mixer = audioMixerRef.current;
-    if (!mixer) return;
-    if (isPlaying && project?.audioClips?.length) {
-      mixer.startPlayback(project.audioClips, outputTimeMs).catch(() => {});
-    } else {
-      mixer.stopAll();
-    }
-  }, [isPlaying, project?.audioClips]);
 
   const flashStatus = useCallback((msg: string, durationMs = 3600) => {
     setStatusMessage(msg);
@@ -124,121 +84,141 @@ export const StudioApp: React.FC = () => {
     }
   }, []);
 
-  const totalOutputMs = useMemo(() => {
-    if (!project) return 0;
-    return new TimelineMapper(project.clips).getTotalOutputDurationMs();
-  }, [project]);
+  // Cleanup video ObjectURL on unmount to prevent memory leaks on long sessions
+  useEffect(() => {
+    return () => {
+      if (videoUrl) URL.revokeObjectURL(videoUrl);
+    };
+  }, [videoUrl]);
 
-  const commitProject = useCallback(
-    (updater: (prev: EditProject) => EditProject, actionLabel = '编辑工程') => {
-      setProject((prev) => {
-        if (!prev) return prev;
-        const next = updater(prev);
-        if (historyRef.current) {
-          historyRef.current.push(next);
-        } else {
-          historyRef.current = new HistoryStack(next);
-        }
-        if (activeSession) {
-          updateRecordingSessionProject(activeSession.id, next).catch(() => {});
-        }
-        return next;
-      });
-      setUndoLabels((prev) => [...prev.slice(-39), actionLabel]);
-      setRedoLabels([]);
+  const {
+    project,
+    canUndo,
+    canRedo,
+    lastUndoLabel,
+    lastRedoLabel,
+    resetProject,
+    commitProject,
+    handleUndo,
+    handleRedo,
+  } = useProjectHistory(activeSession?.id ?? null, flashStatus);
+
+  const {
+    outputTimeMs,
+    setOutputTimeMs,
+    isPlaying,
+    setIsPlaying,
+    totalOutputMs,
+    seekOutput,
+    flushPendingSeek,
+    resetPlayback,
+  } = useTimelinePlayback(videoRef, project);
+
+  const refreshStorageStats = useCallback(async () => {
+    const info = await getStorageQuotaInfo();
+    if (info) {
+      const pct = info.quotaBytes > 0 ? Math.round((info.usageBytes / info.quotaBytes) * 100) : 0;
+      setStorageSummary(`${formatBytes(info.usageBytes)} (${pct}%)`);
+    }
+  }, []);
+
+  const loadSessionRef = useRef<(id: string) => Promise<void>>(async () => {});
+
+  const refreshSessions = useCallback(
+    async (preferredId?: string) => {
+      const [list, draftList] = await Promise.all([
+        listRecordingSessions(),
+        listDraftSessions().catch(() => [] as DraftSessionMeta[]),
+      ]);
+      setSessions(list);
+      setDrafts(draftList);
+      refreshStorageStats().catch(() => {});
+
+      const targetId = preferredId || list[0]?.id;
+      if (targetId) {
+        await loadSessionRef.current(targetId);
+      } else {
+        setActiveSession(null);
+        resetProject(null);
+        setVideoUrl(null);
+      }
     },
-    [activeSession]
+    [refreshStorageStats, resetProject]
   );
 
-  const handleUndo = useCallback(() => {
-    if (!historyRef.current?.canUndo) return;
-    const prev = historyRef.current.undo();
-    setProject(prev);
-    setUndoLabels((labels) => {
-      const last = labels[labels.length - 1];
-      if (last) {
-        setRedoLabels((r) => [...r, last]);
-        flashStatus(`已撤销：${last}`, 2000);
-      }
-      return labels.slice(0, -1);
-    });
-    if (activeSession) {
-      updateRecordingSessionProject(activeSession.id, prev).catch(() => {});
-    }
-  }, [activeSession, flashStatus]);
+  const {
+    exporting,
+    exportProgress,
+    exportMaxWidth,
+    setExportMaxWidth,
+    autoWipeRawAfterExport,
+    setAutoWipeRawAfterExport,
+    gifPreviewUrl,
+    gifSizeBytes,
+    clearGifPreview,
+    handleExportVideo,
+    handleExportGif,
+  } = useExportController({
+    videoRef,
+    activeSession,
+    project,
+    flashStatus,
+    onSessionWiped: async () => {
+      setShowExportPopover(false);
+      await refreshSessions();
+    },
+  });
 
-  const handleRedo = useCallback(() => {
-    if (!historyRef.current?.canRedo) return;
-    const next = historyRef.current.redo();
-    setProject(next);
-    setRedoLabels((labels) => {
-      const last = labels[labels.length - 1];
-      if (last) {
-        setUndoLabels((u) => [...u, last]);
-        flashStatus(`已重做：${last}`, 2000);
-      }
-      return labels.slice(0, -1);
-    });
-    if (activeSession) {
-      updateRecordingSessionProject(activeSession.id, next).catch(() => {});
-    }
-  }, [activeSession, flashStatus]);
+  const loadSession = useCallback(
+    async (id: string) => {
+      const rec = await getRecordingSession(id);
+      if (!rec) return;
+      clearGifPreview();
 
-  const loadSession = async (id: string) => {
-    const rec = await getRecordingSession(id);
-    if (!rec) return;
-    if (videoUrl) URL.revokeObjectURL(videoUrl);
-    if (gifPreviewUrl) URL.revokeObjectURL(gifPreviewUrl);
+      const url = URL.createObjectURL(rec.videoBlob);
+      const initialProject =
+        rec.editProject ??
+        createInitialEditProject({
+          sessionId: rec.id,
+          durationMs: rec.durationMs,
+          events: rec.events,
+          config: rec.config,
+          viewportWidth: rec.viewportWidth,
+          viewportHeight: rec.viewportHeight,
+          isRawCapture: rec.isRawCapture ?? false,
+        });
 
-    const url = URL.createObjectURL(rec.videoBlob);
-    const initialProject =
-      rec.editProject ??
-      createInitialEditProject({
-        sessionId: rec.id,
-        durationMs: rec.durationMs,
-        events: rec.events,
-        config: rec.config,
-        viewportWidth: rec.viewportWidth,
-        viewportHeight: rec.viewportHeight,
-        isRawCapture: rec.isRawCapture ?? false,
-      });
+      resetProject(initialProject);
+      resetPlayback();
+      setActiveSession(rec);
+      setTitleDraft(rec.title || rec.id);
+      setEditingTitle(false);
+      setVideoUrl(url);
+      setSelection(null);
+      setPendingIdleSpans([]);
+      setShowCherryPickModal(false);
+      setShowExportPopover(false);
+      setStatusMessage(null);
+    },
+    [clearGifPreview, resetProject, resetPlayback]
+  );
 
-    historyRef.current = new HistoryStack(initialProject);
-    setActiveSession(rec);
-    setTitleDraft(rec.title || rec.id);
-    setEditingTitle(false);
-    setVideoUrl(url);
-    setProject(initialProject);
-    setSelection(null);
-    setPendingIdleSpans([]);
-    setUndoLabels([]);
-    setRedoLabels([]);
-    setOutputTimeMs(0);
-    setIsPlaying(false);
-    setShowCherryPickModal(false);
-    setShowExportPopover(false);
-    setGifPreviewUrl(null);
-    setGifSizeBytes(0);
-    setStatusMessage(null);
-  };
-
-  const refreshSessions = async (preferredId?: string) => {
-    const list = await listRecordingSessions();
-    setSessions(list);
-    const targetId = preferredId || activeSession?.id || list[0]?.id;
-    if (targetId) {
-      await loadSession(targetId);
-    } else {
-      setActiveSession(null);
-      setProject(null);
-      setVideoUrl(null);
-    }
-  };
+  loadSessionRef.current = loadSession;
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     refreshSessions(params.get('session') || undefined);
   }, []);
+
+  useAiStudioBridge({
+    project,
+    activeSession,
+    commitProject,
+    handleUndo,
+    handleRedo,
+    handleExportVideo,
+    handleExportGif,
+  });
 
   const handleSaveTitle = async () => {
     setEditingTitle(false);
@@ -248,57 +228,50 @@ export const StudioApp: React.FC = () => {
       setTitleDraft(activeSession.title);
       return;
     }
-    const updated: RecordingSessionRecord = { ...activeSession, title: trimmed };
-    setActiveSession(updated);
+    setActiveSession({ ...activeSession, title: trimmed });
     setSessions((prev) =>
-      prev.map((s) => (s.id === updated.id ? { ...s, title: trimmed } : s))
+      prev.map((s) => (s.id === activeSession.id ? { ...s, title: trimmed } : s))
     );
-    await saveRecordingSession(updated).catch(() => {});
+    await updateRecordingSessionTitle(activeSession.id, trimmed).catch(() => {});
     flashStatus(`项目已重命名为「${trimmed}」`, 2200);
   };
 
-  const timelineMapper = useMemo(
-    () => (project ? new TimelineMapper(project.clips) : null),
-    [project]
-  );
-  const pendingSeekSecRef = useRef<number | null>(null);
-
-  // Serialized non-blocking seek scheduler: never interrupts an in-flight decode
-  const scheduleVideoSeek = useCallback((targetSec: number) => {
-    const video = videoRef.current;
-    if (!video || video.readyState < 1) return;
-    if (video.seeking) {
-      pendingSeekSecRef.current = targetSec;
-      return;
-    }
-    if (Math.abs(video.currentTime - targetSec) > 0.012) {
-      video.currentTime = targetSec;
-    }
-  }, []);
-
-  const flushPendingSeek = useCallback(() => {
-    const video = videoRef.current;
-    const nextSec = pendingSeekSecRef.current;
-    pendingSeekSecRef.current = null;
-    if (!video || nextSec === null) return;
-    if (Math.abs(video.currentTime - nextSec) > 0.012) {
-      video.currentTime = nextSec;
-    }
-  }, []);
-
-  const seekOutput = useCallback(
-    (outMs: number) => {
-      if (!timelineMapper) return;
-      const total = timelineMapper.getTotalOutputDurationMs();
-      const clamped = Math.min(total, Math.max(0, outMs));
-      setOutputTimeMs(clamped);
-      const mapped = timelineMapper.outputToSource(clamped);
-      if (mapped) {
-        scheduleVideoSeek(mapped.sourceMs / 1000);
+  const handleRecoverDraft = useCallback(
+    async (draftId: string) => {
+      flashStatus('正在合并草稿分片并恢复录制...', 0);
+      const recovered = await recoverDraftSession(draftId);
+      if (!recovered) {
+        flashStatus('草稿分片为空，已自动清理', 3000);
+        await refreshSessions(activeSession?.id);
+        return;
       }
+      flashStatus(`已成功恢复异常中断录制「${recovered.title}」`, 4000);
+      await refreshSessions(recovered.id);
     },
-    [timelineMapper, scheduleVideoSeek]
+    [activeSession?.id, flashStatus, refreshSessions]
   );
+
+  const handleDiscardDraft = useCallback(
+    async (draftId: string) => {
+      await deleteDraftSession(draftId);
+      setDrafts((prev) => prev.filter((d) => d.id !== draftId));
+      refreshStorageStats().catch(() => {});
+      flashStatus('已清理未完成录制草稿', 2500);
+    },
+    [flashStatus, refreshStorageStats]
+  );
+
+  const handleClearAllSessions = useCallback(async () => {
+    await clearAllRecordings();
+    clearGifPreview();
+    setActiveSession(null);
+    resetProject(null);
+    setVideoUrl(null);
+    setSessions([]);
+    setDrafts([]);
+    refreshStorageStats().catch(() => {});
+    flashStatus('已清空全部本地未打码原片、草稿与配音缓存', 4000);
+  }, [clearGifPreview, resetProject, refreshStorageStats, flashStatus]);
 
   const handleUpdateBlockTiming = useCallback(
     (
@@ -307,87 +280,40 @@ export const StudioApp: React.FC = () => {
       sourceStartMs: number,
       sourceEndMs: number
     ) => {
-      commitProject((prev) => {
-        if (kind === 'zoom') {
+      commitProject(
+        (prev) => {
+          if (kind === 'zoom') {
+            return {
+              ...prev,
+              zooms: prev.zooms.map((z) =>
+                z.id === id
+                  ? { ...z, startMs: sourceStartMs, endMs: sourceEndMs, aiGenerated: false }
+                  : z
+              ),
+            };
+          }
+          if (kind === 'caption') {
+            return {
+              ...prev,
+              captions: prev.captions.map((c) =>
+                c.id === id
+                  ? { ...c, startMs: sourceStartMs, endMs: sourceEndMs, aiGenerated: false }
+                  : c
+              ),
+            };
+          }
           return {
             ...prev,
-            zooms: prev.zooms.map((z) =>
-              z.id === id
-                ? { ...z, startMs: sourceStartMs, endMs: sourceEndMs, aiGenerated: false }
-                : z
+            annotations: prev.annotations.map((a) =>
+              a.id === id ? { ...a, startMs: sourceStartMs, endMs: sourceEndMs } : a
             ),
           };
-        }
-        if (kind === 'caption') {
-          return {
-            ...prev,
-            captions: prev.captions.map((c) =>
-              c.id === id
-                ? { ...c, startMs: sourceStartMs, endMs: sourceEndMs, aiGenerated: false }
-                : c
-            ),
-          };
-        }
-        return {
-          ...prev,
-          annotations: prev.annotations.map((a) =>
-            a.id === id ? { ...a, startMs: sourceStartMs, endMs: sourceEndMs } : a
-          ),
-        };
-      }, kind === 'caption' ? '调整字幕时间' : kind === 'annotation' ? '调整打码时间' : '调整镜头时间');
+        },
+        kind === 'caption' ? '调整字幕时间' : kind === 'annotation' ? '调整打码时间' : '调整镜头时间'
+      );
     },
     [commitProject]
   );
-
-  // Playback loop synchronized with TimelineMapper
-  useEffect(() => {
-    if (!isPlaying || !project || !videoRef.current) return;
-    const video = videoRef.current;
-    const mapper = new TimelineMapper(project.clips);
-    const totalOut = mapper.getTotalOutputDurationMs();
-    let lastPerf = performance.now();
-    let currentOut = outputTimeMs;
-
-    const mappedInit = mapper.outputToSource(currentOut);
-    if (mappedInit) {
-      video.playbackRate = mappedInit.clip.speed;
-      video.currentTime = mappedInit.sourceMs / 1000;
-    }
-    video.play().catch(() => {});
-
-    const tick = (now: number) => {
-      const dt = Math.min(100, now - lastPerf);
-      lastPerf = now;
-      currentOut += dt;
-
-      if (currentOut >= totalOut) {
-        setOutputTimeMs(0);
-        setIsPlaying(false);
-        video.pause();
-        return;
-      }
-
-      const mapped = mapper.outputToSource(currentOut);
-      if (mapped) {
-        if (Math.abs(video.playbackRate - mapped.clip.speed) > 0.05) {
-          video.playbackRate = mapped.clip.speed;
-        }
-        const expectedSec = mapped.sourceMs / 1000;
-        if (Math.abs(video.currentTime - expectedSec) > 0.14) {
-          video.currentTime = expectedSec;
-        }
-      }
-
-      setOutputTimeMs(currentOut);
-      playLoopRef.current = requestAnimationFrame(tick);
-    };
-
-    playLoopRef.current = requestAnimationFrame(tick);
-    return () => {
-      cancelAnimationFrame(playLoopRef.current);
-      video.pause();
-    };
-  }, [isPlaying, project]);
 
   const handleSplitAtPlayhead = useCallback(() => {
     if (!project) return;
@@ -456,81 +382,8 @@ export const StudioApp: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo, handleSplitAtPlayhead, handleDeleteSelected]);
+  }, [handleUndo, handleRedo, handleSplitAtPlayhead, handleDeleteSelected, setIsPlaying]);
 
-  const downloadUrl = (url: string, filename: string) => {
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  };
-
-  const handleExportVideo = useCallback(async () => {
-    if (!videoRef.current || !activeSession || !project) return;
-    setExporting(true);
-    setExportProgress(0);
-    const t0 = performance.now();
-    flashStatus('正在使用硬件加速渲染成片视频...', 0);
-    try {
-      const { blob, mimeType, engine } = await exportProjectToVideo({
-        video: videoRef.current,
-        session: activeSession,
-        project,
-        fps: 30,
-        format: 'auto',
-        onProgress: setExportProgress,
-      });
-      const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1);
-      const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
-      const url = URL.createObjectURL(blob);
-      downloadUrl(url, `${activeSession.id}-edited.${ext}`);
-      window.setTimeout(() => URL.revokeObjectURL(url), 10000);
-      const engineTag = engine === 'webcodecs' ? 'WebCodecs 硬编' : '顺播模式';
-      flashStatus(`成片已导出（${engineTag} · ${elapsedSec}s · ${formatBytes(blob.size)}）`, 5000);
-    } catch (err) {
-      flashStatus(`视频导出失败：${err instanceof Error ? err.message : String(err)}`, 5000);
-    } finally {
-      setExporting(false);
-    }
-  }, [activeSession, project, flashStatus]);
-
-  const handleExportGif = useCallback(
-    async (customOpts?: Partial<GifExportOptions>) => {
-      if (!videoRef.current || !activeSession || !project) return;
-      setExporting(true);
-      setExportProgress(0);
-      flashStatus('正在渲染并编码高清 256 色 GIF...', 0);
-      try {
-        const blob = await exportProjectToGif({
-          video: videoRef.current,
-          session: activeSession,
-          project,
-          options: {
-            ...DEFAULT_GIF_OPTIONS,
-            mode: 'range',
-            fps: 10,
-            width: 800,
-            ...customOpts,
-          },
-          onProgress: setExportProgress,
-        });
-        if (gifPreviewUrl) URL.revokeObjectURL(gifPreviewUrl);
-        const url = URL.createObjectURL(blob);
-        setGifPreviewUrl(url);
-        setGifSizeBytes(blob.size);
-        flashStatus(`高清 GIF 合成完成（${formatBytes(blob.size)}）`, 4500);
-      } catch (err) {
-        flashStatus(`GIF 导出失败：${err instanceof Error ? err.message : String(err)}`, 5000);
-      } finally {
-        setExporting(false);
-      }
-    },
-    [activeSession, project, gifPreviewUrl, flashStatus]
-  );
-
-  // AI Copilot "Preview First, Accept/Ignore" Idle Detection
   const handleDetectIdleSpans = useCallback(() => {
     if (!project || !activeSession) return;
     const spans = detectIdleSpans(project, activeSession.events, {
@@ -560,13 +413,16 @@ export const StudioApp: React.FC = () => {
   const handleAcceptAllIdle = useCallback(
     (mode: 'cut' | 'speedup') => {
       if (pendingIdleSpans.length === 0) return;
-      commitProject((prev) => {
-        let next = prev;
-        for (const span of pendingIdleSpans) {
-          next = applyIdleSpanDecision(next, span, mode, 3.0);
-        }
-        return next;
-      }, mode === 'cut' ? '一键删除全部空镜' : '全部空镜 3x 加速');
+      commitProject(
+        (prev) => {
+          let next = prev;
+          for (const span of pendingIdleSpans) {
+            next = applyIdleSpanDecision(next, span, mode, 3.0);
+          }
+          return next;
+        },
+        mode === 'cut' ? '一键删除全部空镜' : '全部空镜 3x 加速'
+      );
       setPendingIdleSpans([]);
       flashStatus(mode === 'cut' ? '已删除全部待删空镜' : '已将全部空镜设为 3x 加速');
     },
@@ -586,111 +442,6 @@ export const StudioApp: React.FC = () => {
     },
     [project, activeSession, commitProject, flashStatus]
   );
-
-  // Expose AI-Native Studio Protocol on window.__EGO_STUDIO__
-  useEffect(() => {
-    const studioApi = {
-      version: '2.0.0',
-      getProject: () => project,
-      applyPatch: (patch: ProjectPatch) => {
-        commitProject((prev) => applyProjectPatch(prev, patch), 'AI Patch');
-        return { ok: true };
-      },
-      undo: () => {
-        handleUndo();
-        return { ok: true };
-      },
-      redo: () => {
-        handleRedo();
-        return { ok: true };
-      },
-      autoTrimIdle: (opts?: Parameters<typeof autoTrimIdle>[2]) => {
-        if (!activeSession) return { ok: false, error: 'No active session' };
-        commitProject((prev) => autoTrimIdle(prev, activeSession.events, opts), 'AI 删空镜');
-        return { ok: true };
-      },
-      autoPolishZooms: (opts?: Parameters<typeof autoPolishZooms>[1]) => {
-        commitProject((prev) => autoPolishZooms(prev, opts), 'AI 平滑镜头');
-        return { ok: true };
-      },
-      autoGenerateCaptions: () => {
-        if (!activeSession) return { ok: false, error: 'No active session' };
-        commitProject((prev) => autoGenerateCaptions(prev, activeSession.events), 'AI 生成字幕');
-        return { ok: true };
-      },
-      addPrivacyBlur: (normRect: NormRect, opts?: Parameters<typeof addPrivacyBlur>[2]) => {
-        commitProject((prev) => addPrivacyBlur(prev, normRect, opts), 'AI 脱敏打码');
-        return { ok: true };
-      },
-      exportProject: async (opts?: { format?: 'mp4' | 'webm' | 'gif' }) => {
-        if (opts?.format === 'gif') {
-          await handleExportGif();
-        } else {
-          await handleExportVideo();
-        }
-        return { ok: true };
-      },
-      configureTts: async (partial: Partial<TtsConfig>) => {
-        const next = await saveTtsConfig(partial);
-        return { ok: true, config: { ...next, apiKey: next.apiKey ? '***' : '' } };
-      },
-      listVoices: async () => {
-        const cfg = await loadTtsConfig();
-        return await listVoices(cfg);
-      },
-      generateVoiceover: async (opts?: {
-        voice?: string;
-        fromCaptions?: boolean;
-        items?: Array<{ startMs: number; text: string }>;
-      }) => {
-        if (!project) return { ok: false, error: 'No active project' };
-        const cfg = await loadTtsConfig();
-        const voice = opts?.voice || cfg.defaultVoice || 'voice_01';
-        const mapper = new TimelineMapper(project.clips);
-
-        const queue: Array<{ startMs: number; text: string; captionId?: string }> =
-          opts?.items && opts.items.length > 0
-            ? opts.items.map((it) => ({ startMs: it.startMs, text: it.text }))
-            : project.captions.map((c) => ({
-                startMs: mapper.sourceToOutput(c.startMs) ?? 0,
-                text: c.text,
-                captionId: c.id,
-              }));
-
-        if (!queue.length) {
-          return { ok: false, error: 'No captions or items provided for voiceover' };
-        }
-
-        const generated: AudioClip[] = [];
-        let prevEndMs = 0;
-        for (let i = 0; i < queue.length; i++) {
-          const item = queue[i];
-          const res = await synthesizeSpeech(cfg, { input: item.text, voice });
-          const id = `aud_ai_${Date.now().toString(36)}_${i}`;
-          const blobKey = `audio_${project.sessionId}_${id}`;
-          await saveAudioBlob(blobKey, res.blob);
-          const startMs = Math.max(prevEndMs + 120, Math.round(item.startMs));
-          prevEndMs = startMs + res.durationMs;
-          generated.push({
-            id,
-            startMs,
-            durationMs: res.durationMs,
-            text: item.text,
-            voice,
-            audioBlobKey: blobKey,
-            volume: 1.0,
-            peaks: res.peaks,
-            linkedCaptionId: item.captionId,
-            aiGenerated: true,
-          });
-        }
-
-        commitProject((prev) => ({ ...prev, audioClips: generated }), `AI 自动配音 (${generated.length}条)`);
-        return { ok: true, count: generated.length, clips: generated };
-      },
-    };
-    (window as unknown as Record<string, unknown>).__EGO_STUDIO__ = studioApi;
-  }, [project, activeSession, commitProject, handleUndo, handleRedo, handleExportVideo, handleExportGif]);
 
   const addZoomAtPlayhead = useCallback(() => {
     if (!project) return;
@@ -744,12 +495,8 @@ export const StudioApp: React.FC = () => {
     setSelection({ kind: 'caption', id });
   }, [project, outputTimeMs, commitProject]);
 
-  const lastUndoLabel = undoLabels[undoLabels.length - 1];
-  const lastRedoLabel = redoLabels[redoLabels.length - 1];
-
   return (
     <div className="studio-root">
-      {/* Hidden video element driving deterministic Canvas rendering */}
       {videoUrl && (
         <video
           ref={videoRef}
@@ -765,7 +512,6 @@ export const StudioApp: React.FC = () => {
 
       {/* 44px Minimal Header Bar */}
       <header className="studio-header">
-        {/* Left: Brand Logo */}
         <div className="row" style={{ gap: 8 }}>
           <div
             style={{
@@ -797,8 +543,24 @@ export const StudioApp: React.FC = () => {
           </span>
         </div>
 
-        {/* Center: Double-Click Editable Title + Spec Micro-Badge + Toast */}
         <div className="row" style={{ gap: 10, minWidth: 0 }}>
+          {drafts.length > 0 && (
+            <button
+              className="studio-icon-btn"
+              style={{
+                padding: '3px 9px',
+                fontSize: 11,
+                background: 'rgba(245, 158, 11, 0.14)',
+                borderColor: 'rgba(245, 158, 11, 0.45)',
+                color: '#fbbf24',
+              }}
+              onClick={() => handleRecoverDraft(drafts[0].id)}
+              title="检测到浏览器异常退出留下的录制分片，点击立即合并恢复"
+            >
+              <RotateCcw size={12} /> 恢复异常中断录制 ({drafts.length})
+            </button>
+          )}
+
           {activeSession && (
             <>
               {editingTitle ? (
@@ -834,7 +596,7 @@ export const StudioApp: React.FC = () => {
                     fontWeight: 500,
                     color: 'var(--text-primary)',
                     cursor: 'text',
-                    maxWidth: 280,
+                    maxWidth: 260,
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
@@ -868,7 +630,7 @@ export const StudioApp: React.FC = () => {
                 background: 'rgba(0, 210, 255, 0.14)',
                 border: '1px solid rgba(0, 210, 255, 0.35)',
                 color: '#7dd3fc',
-                maxWidth: 320,
+                maxWidth: 340,
                 overflow: 'hidden',
                 textOverflow: 'ellipsis',
                 whiteSpace: 'nowrap',
@@ -879,11 +641,10 @@ export const StudioApp: React.FC = () => {
           )}
         </div>
 
-        {/* Right: Undo/Redo + Single Gradient CTA "导出成片" */}
         <div className="row" style={{ gap: 6, position: 'relative' }}>
           <button
             className="studio-icon-btn"
-            disabled={!historyRef.current?.canUndo}
+            disabled={!canUndo}
             onClick={handleUndo}
             title={lastUndoLabel ? `撤销：${lastUndoLabel} (Cmd+Z)` : '撤销 (Cmd+Z)'}
           >
@@ -891,7 +652,7 @@ export const StudioApp: React.FC = () => {
           </button>
           <button
             className="studio-icon-btn"
-            disabled={!historyRef.current?.canRedo}
+            disabled={!canRedo}
             onClick={handleRedo}
             title={lastRedoLabel ? `重做：${lastRedoLabel} (Cmd+Shift+Z)` : '重做 (Cmd+Shift+Z)'}
           >
@@ -907,7 +668,6 @@ export const StudioApp: React.FC = () => {
             {exporting ? `导出中 ${exportProgress}%` : '导出成片'}
           </button>
 
-          {/* Export Popover */}
           {showExportPopover && activeSession && project && (
             <div className="studio-export-popover">
               <div className="between" style={{ marginBottom: 10 }}>
@@ -918,6 +678,44 @@ export const StudioApp: React.FC = () => {
               </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {/* Export Quality Selector (P1-7 Encoder Compatibility) */}
+                <div className="between" style={{ fontSize: 11.5 }}>
+                  <span style={{ color: 'var(--text-muted)' }}>导出清晰度</span>
+                  <div className="row" style={{ gap: 4 }}>
+                    {([2560, 1920, 1280] as ExportMaxWidth[]).map((w) => (
+                      <button
+                        key={w}
+                        className={`studio-icon-btn ${exportMaxWidth === w ? 'active' : ''}`}
+                        style={{ padding: '2px 7px', fontSize: 11 }}
+                        onClick={() => setExportMaxWidth(w)}
+                      >
+                        {w === 2560 ? '2K' : w === 1920 ? '1080p' : '720p'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Privacy Auto-Wipe Toggle (P0-2) */}
+                <label
+                  className="row"
+                  style={{
+                    gap: 6,
+                    fontSize: 11.5,
+                    color: 'var(--text-secondary)',
+                    cursor: 'pointer',
+                    padding: '4px 6px',
+                    borderRadius: 7,
+                    background: 'var(--bg-elevated)',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={autoWipeRawAfterExport}
+                    onChange={(e) => setAutoWipeRawAfterExport(e.target.checked)}
+                  />
+                  导出成片后自动擦除未打码原片
+                </label>
+
                 <button
                   className="studio-cta-btn"
                   style={{ width: '100%', justifyContent: 'center', padding: '9px 12px' }}
@@ -963,7 +761,7 @@ export const StudioApp: React.FC = () => {
                       type: 'application/json',
                     });
                     const url = URL.createObjectURL(blob);
-                    downloadUrl(url, `${activeSession.id}-project.edl.json`);
+                    triggerBrowserDownload(url, `${activeSession.id}-project.edl.json`);
                     window.setTimeout(() => URL.revokeObjectURL(url), 5000);
                     flashStatus('已导出非破坏性 EDL 工程 JSON');
                   }}
@@ -1018,7 +816,9 @@ export const StudioApp: React.FC = () => {
                   </div>
                   <button
                     className="studio-icon-btn active"
-                    onClick={() => downloadUrl(gifPreviewUrl, `${activeSession.id}-edited.gif`)}
+                    onClick={() =>
+                      triggerBrowserDownload(gifPreviewUrl, `${activeSession.id}-edited.gif`)
+                    }
                   >
                     下载
                   </button>
@@ -1029,12 +829,14 @@ export const StudioApp: React.FC = () => {
         </div>
       </header>
 
-      {/* Middle 3-Column Workspace: Left Rail+Drawer | Cinema Stage | Right Inspector */}
+      {/* Middle 3-Column Workspace */}
       <div className="studio-middle">
         <LeftRailDrawer
           activeTab={railTab}
           onSelectTab={(tab) => setRailTab((prev) => (prev === tab ? null : tab))}
           sessions={sessions}
+          drafts={drafts}
+          storageSummary={storageSummary}
           activeSessionId={activeSession?.id ?? null}
           project={project}
           pendingIdleSpans={pendingIdleSpans}
@@ -1043,6 +845,9 @@ export const StudioApp: React.FC = () => {
             await deleteRecordingSession(id);
             await refreshSessions(activeSession?.id === id ? undefined : activeSession?.id);
           }}
+          onClearAllSessions={handleClearAllSessions}
+          onRecoverDraft={handleRecoverDraft}
+          onDiscardDraft={handleDiscardDraft}
           onDetectIdleSpans={handleDetectIdleSpans}
           onAcceptAllIdle={handleAcceptAllIdle}
           onClearIdleSpans={() => setPendingIdleSpans([])}
@@ -1204,7 +1009,7 @@ export const StudioApp: React.FC = () => {
                 }
               }}
               onExportPng={(dataUrl) => {
-                downloadUrl(dataUrl, `${activeSession.id}-frame.png`);
+                triggerBrowserDownload(dataUrl, `${activeSession.id}-frame.png`);
                 flashStatus('已导出当前帧高清 PNG');
               }}
             />
@@ -1265,7 +1070,9 @@ export const StudioApp: React.FC = () => {
           onClose={() => setShowCherryPickModal(false)}
           onExportFrames={(opts) => handleExportGif(opts)}
           onDownloadGif={() => {
-            if (gifPreviewUrl) downloadUrl(gifPreviewUrl, `${activeSession.id}-cherry-pick.gif`);
+            if (gifPreviewUrl) {
+              triggerBrowserDownload(gifPreviewUrl, `${activeSession.id}-cherry-pick.gif`);
+            }
           }}
         />
       )}

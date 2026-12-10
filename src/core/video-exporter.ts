@@ -3,6 +3,47 @@ import { EditProject, TimelineMapper, VideoClip } from '../shared/edit-project';
 import { GifExportOptions, RecordingSessionRecord } from '../shared/types';
 import { createExportAudioTrack } from './audio-mixer';
 import { renderProjectFrame, resolveCanvasDimensions } from './project-renderer';
+import { getAudioBlob } from './storage';
+
+/**
+ * Dynamically selects ordered H.264 (AVC) codec profile/level strings based on target resolution.
+ * Prevents WebCodecs VideoEncoder failures on 2K/4K canvases where Level 4.0 (avc1.640028) is insufficient.
+ */
+export function pickH264CodecProfiles(width: number, height: number): string[] {
+  const pixels = width * height;
+  if (pixels > 2560 * 1440) {
+    // 4K / UHD -> Level 5.1 (0x33) then 5.0 (0x32)
+    return [
+      'avc1.640033',
+      'avc1.4d0033',
+      'avc1.420033',
+      'avc1.640032',
+      'avc1.4d0032',
+    ];
+  }
+  if (pixels > 1920 * 1080) {
+    // 2K / QHD -> Level 5.0 (0x32) then 4.2 (0x2a) / 4.0 (0x28)
+    return [
+      'avc1.640032',
+      'avc1.4d0032',
+      'avc1.420032',
+      'avc1.64002a',
+      'avc1.640028',
+    ];
+  }
+  // 1080p and below -> Level 4.0 (0x28) down to Baseline 3.0
+  return [
+    'avc1.640028',
+    'avc1.4d0028',
+    'avc1.420028',
+    'avc1.42E01E',
+  ];
+}
+
+function makeEven(n: number): number {
+  const rounded = Math.max(2, Math.round(n));
+  return rounded % 2 === 0 ? rounded : rounded - 1;
+}
 
 function pickExportMimeType(preferred: 'auto' | 'mp4' | 'webm' = 'auto', withAudio = false): string {
   const mp4 = withAudio
@@ -34,7 +75,6 @@ async function seekVideo(video: HTMLVideoElement, timeSec: number): Promise<void
       window.clearTimeout(timer);
       resolve();
     };
-    // Safety timeout in case a WebM lacks cue points near EOF
     const timer = window.setTimeout(done, 1500);
     video.addEventListener('seeked', done, { once: true });
     video.currentTime = target;
@@ -50,13 +90,9 @@ async function resolveSupportedAvcConfig(
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
     return null;
   }
-  const codecs = [
-    'avc1.640028', // High Profile Level 4.0 (1080p)
-    'avc1.4d0028', // Main Profile Level 4.0
-    'avc1.420028', // Baseline Level 4.0
-    'avc1.42E01E', // Baseline Level 3.0
-  ];
-  const hwModes: HardwareAcceleration[] = ['prefer-hardware', 'no-preference'];
+  const codecs = pickH264CodecProfiles(width, height);
+  // Try hardware first, then explicit software fallback, then browser default
+  const hwModes: HardwareAcceleration[] = ['prefer-hardware', 'prefer-software', 'no-preference'];
 
   for (const hardwareAcceleration of hwModes) {
     for (const codec of codecs) {
@@ -82,10 +118,190 @@ async function resolveSupportedAvcConfig(
   return null;
 }
 
+async function resolveSupportedAacConfig(
+  sampleRate: number,
+  numberOfChannels: number
+): Promise<AudioEncoderConfig | null> {
+  if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') {
+    return null;
+  }
+  const cfg: AudioEncoderConfig = {
+    codec: 'mp4a.40.2',
+    sampleRate,
+    numberOfChannels,
+    bitrate: 128_000,
+  };
+  try {
+    const support = await AudioEncoder.isConfigSupported(cfg);
+    return support.supported ? cfg : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Waits for the next decoded frame using requestVideoFrameCallback when available,
- * falling back to requestAnimationFrame.
+ * Renders a deterministic, frame-accurate stereo AudioBuffer combining:
+ * 1) Source video audio (if present), sliced & rate-adjusted according to project.clips
+ * 2) TTS / Voiceover audioClips positioned at their exact output timeline startMs
  */
+async function renderSyncedAudioBuffer(
+  session: RecordingSessionRecord,
+  project: EditProject,
+  sampleRate = 48000
+): Promise<AudioBuffer | null> {
+  if (typeof OfflineAudioContext === 'undefined') return null;
+
+  const mapper = new TimelineMapper(project.clips);
+  const totalOutSec = mapper.getTotalOutputDurationMs() / 1000;
+  if (totalOutSec <= 0.02) return null;
+
+  // Use a temporary decoding context
+  const decodeCtx = new OfflineAudioContext(2, 1, sampleRate);
+
+  // 1) Attempt to decode source video audio (many screen recordings are silent; ignore decode errors)
+  let sourceAudio: AudioBuffer | null = null;
+  try {
+    if (session.videoBlob && session.videoBlob.size > 0 && session.videoBlob.size < 400 * 1024 * 1024) {
+      const buf = await session.videoBlob.arrayBuffer();
+      sourceAudio = await decodeCtx.decodeAudioData(buf.slice(0));
+    }
+  } catch {
+    sourceAudio = null;
+  }
+
+  // 2) Decode all TTS / voiceover clips
+  const decodedClips: Array<{
+    buffer: AudioBuffer;
+    startSec: number;
+    volume: number;
+  }> = [];
+
+  for (const clip of project.audioClips ?? []) {
+    try {
+      const blob = await getAudioBlob(clip.audioBlobKey);
+      if (!blob) continue;
+      const arr = await blob.arrayBuffer();
+      const decoded = await decodeCtx.decodeAudioData(arr);
+      decodedClips.push({
+        buffer: decoded,
+        startSec: Math.max(0, clip.startMs / 1000),
+        volume: Math.min(2, Math.max(0, clip.volume ?? 1)),
+      });
+    } catch {
+      // skip corrupt or missing clip
+    }
+  }
+
+  if (!sourceAudio && decodedClips.length === 0) {
+    return null;
+  }
+
+  const totalFrames = Math.max(1, Math.ceil(totalOutSec * sampleRate));
+  const offline = new OfflineAudioContext(2, totalFrames, sampleRate);
+
+  // Schedule source audio segments aligned 1:1 with cut/speed-adjusted video clips
+  if (sourceAudio) {
+    let outCursorSec = 0;
+    for (const clip of project.clips) {
+      const srcStartSec = Math.max(0, clip.sourceStartMs / 1000);
+      const srcEndSec = Math.min(sourceAudio.duration, clip.sourceEndMs / 1000);
+      const srcDur = srcEndSec - srcStartSec;
+      const outDur = (clip.sourceEndMs - clip.sourceStartMs) / 1000 / clip.speed;
+      if (srcDur > 0.01 && outDur > 0.01) {
+        const srcNode = offline.createBufferSource();
+        srcNode.buffer = sourceAudio;
+        srcNode.playbackRate.value = clip.speed;
+        const gain = offline.createGain();
+        // Slight ducking when voiceover clips exist
+        gain.gain.value = decodedClips.length > 0 ? 0.35 : 1.0;
+        srcNode.connect(gain);
+        gain.connect(offline.destination);
+        srcNode.start(outCursorSec, srcStartSec, srcDur);
+      }
+      outCursorSec += Math.max(0, outDur);
+    }
+  }
+
+  // Schedule voiceover clips at exact output timestamps
+  for (const item of decodedClips) {
+    if (item.startSec >= totalOutSec) continue;
+    const srcNode = offline.createBufferSource();
+    srcNode.buffer = item.buffer;
+    const gain = offline.createGain();
+    gain.gain.value = item.volume;
+    srcNode.connect(gain);
+    gain.connect(offline.destination);
+    const maxPlayDur = Math.max(0.01, totalOutSec - item.startSec);
+    srcNode.start(item.startSec, 0, Math.min(item.buffer.duration, maxPlayDur));
+  }
+
+  return await offline.startRendering();
+}
+
+/**
+ * Encodes a rendered AudioBuffer into AAC frames and writes them into mp4-muxer.
+ */
+async function encodeAudioBufferToMuxer(
+  audioBuffer: AudioBuffer,
+  audioConfig: AudioEncoderConfig,
+  muxer: Muxer<ArrayBufferTarget>
+): Promise<void> {
+  let audioError: Error | null = null;
+  const audioEncoder = new AudioEncoder({
+    output: (chunk, meta) => {
+      muxer.addAudioChunk(chunk, meta);
+    },
+    error: (err) => {
+      audioError = err instanceof Error ? err : new Error(String(err));
+    },
+  });
+  audioEncoder.configure(audioConfig);
+
+  const channels = audioBuffer.numberOfChannels;
+  const sampleRate = audioBuffer.sampleRate;
+  const totalSamples = audioBuffer.length;
+  const chunkSize = 1024;
+
+  const chData: Float32Array[] = [];
+  for (let c = 0; c < channels; c++) {
+    chData.push(audioBuffer.getChannelData(c));
+  }
+
+  for (let offset = 0; offset < totalSamples; offset += chunkSize) {
+    if (audioError) throw audioError;
+    const frameCount = Math.min(chunkSize, totalSamples - offset);
+    const planar = new Float32Array(frameCount * channels);
+    for (let c = 0; c < channels; c++) {
+      planar.set(chData[c].subarray(offset, offset + frameCount), c * frameCount);
+    }
+
+    const audioData = new AudioData({
+      format: 'f32-planar',
+      sampleRate,
+      numberOfFrames: frameCount,
+      numberOfChannels: channels,
+      timestamp: Math.round((offset / sampleRate) * 1_000_000),
+      data: planar,
+    });
+    audioEncoder.encode(audioData);
+    audioData.close();
+
+    if (audioEncoder.encodeQueueSize > 16) {
+      await new Promise<void>((resolve) => {
+        const check = () => {
+          if (audioEncoder.encodeQueueSize <= 8 || audioError) resolve();
+          else setTimeout(check, 4);
+        };
+        check();
+      });
+    }
+  }
+
+  await audioEncoder.flush();
+  audioEncoder.close();
+  if (audioError) throw audioError;
+}
+
 function waitNextVideoFrame(video: HTMLVideoElement): Promise<number> {
   const v = video as HTMLVideoElement & {
     requestVideoFrameCallback?: (cb: (now: number, meta: { mediaTime: number }) => void) => number;
@@ -99,7 +315,6 @@ function waitNextVideoFrame(video: HTMLVideoElement): Promise<number> {
         window.clearTimeout(timer);
         resolve(sec);
       };
-      // Guard against stalled playback near video EOF
       const timer = window.setTimeout(() => done(video.currentTime), 180);
       v.requestVideoFrameCallback!((_now, meta) => done(meta.mediaTime));
     });
@@ -110,9 +325,7 @@ function waitNextVideoFrame(video: HTMLVideoElement): Promise<number> {
 }
 
 /**
- * High-speed WebCodecs hardware-accelerated MP4 exporter.
- * Eliminates per-frame seeking by playing each clip continuously at accelerated speed
- * and encoding frames directly with VideoEncoder + mp4-muxer.
+ * High-speed WebCodecs hardware-accelerated MP4 exporter with deterministic A/V sync.
  */
 async function exportWithWebCodecs(params: {
   video: HTMLVideoElement;
@@ -123,9 +336,22 @@ async function exportWithWebCodecs(params: {
   height: number;
   bitrate: number;
   encoderConfig: VideoEncoderConfig;
+  audioBuffer: AudioBuffer | null;
+  audioConfig: AudioEncoderConfig | null;
   onProgress?: (percent: number) => void;
-}): Promise<{ blob: Blob; mimeType: string; engine: 'webcodecs' }> {
-  const { video, session, project, fps, width, height, encoderConfig, onProgress } = params;
+}): Promise<{ blob: Blob; mimeType: string; engine: 'webcodecs'; hasAudio: boolean }> {
+  const {
+    video,
+    session,
+    project,
+    fps,
+    width,
+    height,
+    encoderConfig,
+    audioBuffer,
+    audioConfig,
+    onProgress,
+  } = params;
   const mapper = new TimelineMapper(project.clips);
   const totalOutMs = mapper.getTotalOutputDurationMs();
   const srcW = video.videoWidth || session.width || 1280;
@@ -136,6 +362,7 @@ async function exportWithWebCodecs(params: {
   canvas.height = height;
   const ctx = canvas.getContext('2d', { alpha: false })!;
 
+  const includeAudio = Boolean(audioBuffer && audioConfig);
   const target = new ArrayBufferTarget();
   const muxer = new Muxer({
     target,
@@ -144,6 +371,13 @@ async function exportWithWebCodecs(params: {
       width,
       height,
     },
+    audio: includeAudio
+      ? {
+          codec: 'aac',
+          numberOfChannels: audioBuffer!.numberOfChannels,
+          sampleRate: audioBuffer!.sampleRate,
+        }
+      : undefined,
     fastStart: 'in-memory',
   });
 
@@ -188,7 +422,6 @@ async function exportWithWebCodecs(params: {
     frameIndex += 1;
     emittedOutMs = frameIndex * frameStepOutMs;
 
-    // Backpressure guard so hardware encoder queue never overflows RAM/VRAM
     if (encoder.encodeQueueSize > 8) {
       await new Promise<void>((resolve) => {
         const check = () => {
@@ -200,7 +433,8 @@ async function exportWithWebCodecs(params: {
     }
   };
 
-  // Stream-decode each clip sequentially (1 seek per clip instead of 30 seeks/sec!)
+  const videoProgressCap = includeAudio ? 88 : 96;
+
   for (const clip of project.clips) {
     const clipSrcDuration = Math.max(0, clip.sourceEndMs - clip.sourceStartMs);
     if (clipSrcDuration < 20) continue;
@@ -208,15 +442,12 @@ async function exportWithWebCodecs(params: {
     const srcStepMs = frameStepOutMs * clip.speed;
     let nextTargetSrcMs = clip.sourceStartMs;
 
-    // Seek once to clip start
     video.pause();
     await seekVideo(video, clip.sourceStartMs / 1000);
 
-    // Emit initial frame of clip
     await encodeCurrentCanvasFrame(nextTargetSrcMs);
     nextTargetSrcMs += srcStepMs;
 
-    // Play continuously at accelerated decode speed (up to 4x) to avoid expensive repeated seeks
     const decodeRate = Math.min(4.0, Math.max(2.0, clip.speed * 2.5));
     video.muted = true;
     video.playbackRate = decodeRate;
@@ -245,14 +476,18 @@ async function exportWithWebCodecs(params: {
           lastMediaMs = mediaMs;
         }
 
-        // Emit all output frames covered up to current decoded mediaMs
         while (nextTargetSrcMs < clip.sourceEndMs && mediaMs + srcStepMs * 0.35 >= nextTargetSrcMs) {
           await encodeCurrentCanvasFrame(nextTargetSrcMs);
           nextTargetSrcMs += srcStepMs;
         }
 
         if (onProgress) {
-          onProgress(Math.min(96, Math.round((emittedOutMs / Math.max(1, totalOutMs)) * 96)));
+          onProgress(
+            Math.min(
+              videoProgressCap,
+              Math.round((emittedOutMs / Math.max(1, totalOutMs)) * videoProgressCap)
+            )
+          );
         }
 
         if (video.ended || mediaMs >= clip.sourceEndMs || stalledCount >= 6) {
@@ -262,7 +497,6 @@ async function exportWithWebCodecs(params: {
       video.pause();
     }
 
-    // Finish any remaining tail frames if video ended slightly early
     while (nextTargetSrcMs < clip.sourceEndMs) {
       await encodeCurrentCanvasFrame(nextTargetSrcMs);
       nextTargetSrcMs += srcStepMs;
@@ -273,6 +507,12 @@ async function exportWithWebCodecs(params: {
   encoder.close();
   if (encodeError) throw encodeError;
 
+  // Encode synchronized AAC audio track when present
+  if (includeAudio && audioBuffer && audioConfig) {
+    if (onProgress) onProgress(92);
+    await encodeAudioBufferToMuxer(audioBuffer, audioConfig, muxer);
+  }
+
   muxer.finalize();
   if (onProgress) onProgress(100);
 
@@ -280,12 +520,12 @@ async function exportWithWebCodecs(params: {
     blob: new Blob([target.buffer], { type: 'video/mp4' }),
     mimeType: 'video/mp4',
     engine: 'webcodecs',
+    hasAudio: includeAudio,
   };
 }
 
 /**
- * Fallback MediaRecorder exporter using continuous clip playback (1 seek per clip)
- * instead of slow per-frame seeking.
+ * Fallback MediaRecorder exporter using continuous clip playback (1 seek per clip).
  */
 async function exportWithMediaRecorder(params: {
   video: HTMLVideoElement;
@@ -297,7 +537,7 @@ async function exportWithMediaRecorder(params: {
   bitrate: number;
   format: 'auto' | 'mp4' | 'webm';
   onProgress?: (percent: number) => void;
-}): Promise<{ blob: Blob; mimeType: string; engine: 'mediarecorder' }> {
+}): Promise<{ blob: Blob; mimeType: string; engine: 'mediarecorder'; hasAudio: boolean }> {
   const { video, session, project, fps, width, height, bitrate, format, onProgress } = params;
   const mapper = new TimelineMapper(project.clips);
   const totalOutMs = mapper.getTotalOutputDurationMs();
@@ -380,38 +620,42 @@ async function exportWithMediaRecorder(params: {
     recorder.stop();
     const blob = await stopPromise;
     if (onProgress) onProgress(100);
-    return { blob, mimeType, engine: 'mediarecorder' };
+    return { blob, mimeType, engine: 'mediarecorder', hasAudio };
   } finally {
     audioSetup.cleanup();
   }
 }
 
 /**
- * Deterministic high-speed video export of an EditProject (clips, speed, zooms, blur masks, captions, style).
- * Automatically uses WebCodecs hardware H.264 + mp4-muxer (5-15x faster than per-frame seek),
- * with seamless fallback to continuous-playback MediaRecorder.
+ * Deterministic high-speed video export of an EditProject (clips, speed, zooms, blur masks, captions, audio, style).
+ * Automatically uses WebCodecs H.264 + AAC + mp4-muxer with dynamic level negotiation & hardware->software fallback,
+ * falling back seamlessly to MediaRecorder if WebCodecs is unsupported.
  */
 export async function exportProjectToVideo(params: {
   video: HTMLVideoElement;
   session: RecordingSessionRecord;
   project: EditProject;
   fps?: number;
+  maxWidth?: number;
   format?: 'auto' | 'mp4' | 'webm';
   onProgress?: (percent: number) => void;
-}): Promise<{ blob: Blob; mimeType: string; engine: 'webcodecs' | 'mediarecorder' }> {
-  const { video, session, project, fps = 30, format = 'auto', onProgress } = params;
+}): Promise<{ blob: Blob; mimeType: string; engine: 'webcodecs' | 'mediarecorder'; hasAudio: boolean }> {
+  const { video, session, project, fps = 30, maxWidth = 1920, format = 'auto', onProgress } = params;
   const mapper = new TimelineMapper(project.clips);
   const totalOutMs = mapper.getTotalOutputDurationMs();
   if (totalOutMs <= 0) {
     throw new Error('No clips available to export');
   }
 
-  const dims = resolveCanvasDimensions(
+  const rawDims = resolveCanvasDimensions(
     project.style.aspectRatio,
     video.videoWidth || session.width || 1280,
     video.videoHeight || session.height || 720,
-    1920
+    maxWidth
   );
+  // H.264 encoders strictly require even width & height
+  const width = makeEven(rawDims.width);
+  const height = makeEven(rawDims.height);
   const bitrate = Math.round((session.config.bitrateMbps || 8) * 1_000_000);
 
   const prevPaused = video.paused;
@@ -419,26 +663,45 @@ export async function exportProjectToVideo(params: {
   const prevMuted = video.muted;
   const prevTime = video.currentTime;
 
-  const hasAudioClips = (project.audioClips?.length ?? 0) > 0;
-
   try {
-    if (format !== 'webm' && !hasAudioClips) {
-      const avcConfig = await resolveSupportedAvcConfig(dims.width, dims.height, fps, bitrate);
+    if (format !== 'webm') {
+      const avcConfig = await resolveSupportedAvcConfig(width, height, fps, bitrate);
       if (avcConfig) {
+        // Prepare synchronized stereo audio buffer (source audio + voiceover clips)
+        let audioBuffer: AudioBuffer | null = null;
+        let audioConfig: AudioEncoderConfig | null = null;
         try {
-          return await exportWithWebCodecs({
-            video,
-            session,
-            project,
-            fps,
-            width: dims.width,
-            height: dims.height,
-            bitrate,
-            encoderConfig: avcConfig,
-            onProgress,
-          });
-        } catch (err) {
-          console.warn('[Wosix Studio] WebCodecs export failed, falling back to MediaRecorder:', err);
+          audioBuffer = await renderSyncedAudioBuffer(session, project, 48000);
+          if (audioBuffer) {
+            audioConfig = await resolveSupportedAacConfig(
+              audioBuffer.sampleRate,
+              audioBuffer.numberOfChannels
+            );
+          }
+        } catch (audioErr) {
+          console.warn('[Wosix Studio] Offline audio mix failed:', audioErr);
+          audioBuffer = null;
+        }
+
+        const needsAudioButNoAac = Boolean(audioBuffer && !audioConfig);
+        if (!needsAudioButNoAac) {
+          try {
+            return await exportWithWebCodecs({
+              video,
+              session,
+              project,
+              fps,
+              width,
+              height,
+              bitrate,
+              encoderConfig: avcConfig,
+              audioBuffer,
+              audioConfig,
+              onProgress,
+            });
+          } catch (err) {
+            console.warn('[Wosix Studio] WebCodecs export failed, falling back to MediaRecorder:', err);
+          }
         }
       }
     }
@@ -448,8 +711,8 @@ export async function exportProjectToVideo(params: {
       session,
       project,
       fps,
-      width: dims.width,
-      height: dims.height,
+      width,
+      height,
       bitrate,
       format,
       onProgress,

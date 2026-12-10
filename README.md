@@ -4,6 +4,8 @@
 
 # Wosix Studio 2.0
 
+**简体中文** | [English](./README.en.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md)
+
 **AI 友好型 Web 演示录制与非破坏性多轨剪辑浏览器插件（优先推荐 Ego 浏览器，兼容 Chrome）**
 
 [![Ego Browser](https://img.shields.io/badge/Recommended-Ego%20Browser-7C5CFF?style=flat-square)](https://github.com)
@@ -156,6 +158,18 @@ npm run build       # 构建生产级 Chrome MV3 插件到 dist/
 ```
 
 ---
+
+## 版本迭代记录
+
+### v2.0.1（2026-12-10）
+- **安全与权限加固（P0）**：`content-bridge` 增加命令白名单与同源 `replyOrigin` 校验；`background` 锁定 `armedOrigin` 与标签页 ID 双重验证，高权限页面 API（`getTimeline / exportVideo / exportGif`）默认关闭，需在弹窗显式开启。
+- **隐私脱敏与原片擦除（P0）**：自动识别 `password / secret / token / apikey / cvv / one-time-code` 及 `[data-wosix-private]` 区域，自动脱敏并生成高斯模糊遮罩；支持「导出成片后自动擦除未打码原片」与「一键清空本地原片」。
+- **断点续录与崩溃恢复（P0）**：Service Worker 状态持久化至 `chrome.storage.session`，Offscreen 每 2 秒流式落盘分片至 IndexedDB，异常重启后 Studio 自动提示一键合并恢复。
+- **性能与长视频优化（P1）**：IndexedDB 升级至 v3，大体积 `videoBlob` 拆离独立存储表（支持 v1/v2 自动迁移）；`cursorTrack` 时空抽稀限流、ObjectURL 自动回收、显示本地存储占用。
+- **多标签页保护与音画同步（P1）**：关闭录制页自动抢救已录内容，切换标签页显示 `BG` 角标与快速切回横幅；引入 `OfflineAudioContext` 离线混音 + WebCodecs `AudioEncoder (AAC)`，带配音/倍速也可走硬件加速 MP4 导出；新增 H.264 动态 Level 适配与 `2K / 1080p / 720p` 三档清晰度切换；Studio 架构解耦为 4 个独立 Hook。
+
+### v2.0.0（2026-12-10）
+- 首个开源版本发布：支持电影级弹簧聚焦放大、矢量鼠标轨迹、AI-Native 录制协议与一键复制 Agent Skill、非破坏性多轨剪辑（EDL）、帧精选 256 色 GIF 导出、IndexTTS2 声音克隆与自动语音讲解。
 
 ## 产品交流与需求反馈
 

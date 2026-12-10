@@ -11,12 +11,15 @@ import {
 } from '../shared/types';
 import { loadRecordingConfig, saveRecordingConfig } from '../core/storage';
 
-const VERSION = '1.1.0';
+const VERSION = '2.0.0';
 const OFFSCREEN_PATH = 'offscreen.html';
+const SW_SESSION_STATE_KEY = 'wosix_sw_state_v1';
 
 interface BackgroundState {
   state: RecorderState;
   armedTabId: number | null;
+  armedOrigin: string | null;
+  activeTabId: number | null;
   sessionId: string | null;
   lastSessionId: string | null;
   startedAtMs: number;
@@ -30,6 +33,8 @@ interface BackgroundState {
 const bg: BackgroundState = {
   state: 'idle',
   armedTabId: null,
+  armedOrigin: null,
+  activeTabId: null,
   sessionId: null,
   lastSessionId: null,
   startedAtMs: 0,
@@ -40,9 +45,129 @@ const bg: BackgroundState = {
   config: { ...DEFAULT_RECORDING_CONFIG },
 };
 
-loadRecordingConfig().then((cfg) => {
-  bg.config = cfg;
-});
+function safeOrigin(url?: string): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
+function persistSessionState(): void {
+  try {
+    chrome.storage.session
+      ?.set({
+        [SW_SESSION_STATE_KEY]: {
+          state: bg.state,
+          armedTabId: bg.armedTabId,
+          armedOrigin: bg.armedOrigin,
+          sessionId: bg.sessionId,
+          lastSessionId: bg.lastSessionId,
+          startedAtMs: bg.startedAtMs,
+          pausedAtMs: bg.pausedAtMs,
+          pausedTotalMs: bg.pausedTotalMs,
+          events: bg.events.slice(-400),
+          lastTimeline: bg.lastTimeline.slice(-400),
+        },
+      })
+      .catch(() => {});
+  } catch {
+    // ignore in environments without storage.session
+  }
+}
+
+function updateExtensionBadge(): void {
+  try {
+    if (bg.state === 'recording') {
+      const onOtherTab =
+        bg.activeTabId !== null && bg.armedTabId !== null && bg.activeTabId !== bg.armedTabId;
+      chrome.action.setBadgeText({ text: onOtherTab ? 'BG' : 'REC' });
+      chrome.action.setBadgeBackgroundColor({ color: onOtherTab ? '#f59e0b' : '#ef4444' });
+    } else if (bg.state === 'paused') {
+      chrome.action.setBadgeText({ text: 'II' });
+      chrome.action.setBadgeBackgroundColor({ color: '#eab308' });
+    } else if (bg.state === 'armed') {
+      chrome.action.setBadgeText({ text: 'ON' });
+      chrome.action.setBadgeBackgroundColor({ color: '#0ea5e9' });
+    } else {
+      chrome.action.setBadgeText({ text: '' });
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function hasExistingOffscreen(): Promise<boolean> {
+  const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_PATH);
+  const existing = await chrome.runtime.getContexts({
+    contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
+    documentUrls: [offscreenUrl],
+  });
+  return existing.length > 0;
+}
+
+/**
+ * Rehydrates Service Worker state from chrome.storage.session and reconciles with live Offscreen document (P0-3).
+ */
+const readyPromise: Promise<void> = (async () => {
+  bg.config = await loadRecordingConfig();
+  try {
+    const stored = await chrome.storage.session?.get(SW_SESSION_STATE_KEY);
+    const saved = stored?.[SW_SESSION_STATE_KEY] as Partial<BackgroundState> | undefined;
+    if (saved) {
+      bg.state = saved.state ?? 'idle';
+      bg.armedTabId = saved.armedTabId ?? null;
+      bg.armedOrigin = saved.armedOrigin ?? null;
+      bg.sessionId = saved.sessionId ?? null;
+      bg.lastSessionId = saved.lastSessionId ?? null;
+      bg.startedAtMs = saved.startedAtMs ?? 0;
+      bg.pausedAtMs = saved.pausedAtMs ?? null;
+      bg.pausedTotalMs = saved.pausedTotalMs ?? 0;
+      bg.events = Array.isArray(saved.events) ? saved.events : [];
+      bg.lastTimeline = Array.isArray(saved.lastTimeline) ? saved.lastTimeline : [];
+    }
+
+    // Reconcile with live offscreen document if SW woke up from sleep
+    if (bg.state !== 'idle') {
+      const offscreenAlive = await hasExistingOffscreen();
+      if (!offscreenAlive) {
+        bg.state = 'idle';
+        bg.armedTabId = null;
+        bg.armedOrigin = null;
+        bg.sessionId = null;
+        persistSessionState();
+      } else {
+        const ping = await chrome.runtime
+          .sendMessage({ target: 'offscreen', type: 'OFFSCREEN_PING_STATE' })
+          .catch(() => null) as {
+          ok?: boolean;
+          hasStream?: boolean;
+          isRecording?: boolean;
+          isPaused?: boolean;
+          sessionId?: string | null;
+        } | null;
+
+        if (!ping?.hasStream) {
+          bg.state = 'idle';
+          bg.armedTabId = null;
+          bg.armedOrigin = null;
+          bg.sessionId = null;
+        } else if (ping.isRecording) {
+          bg.state = ping.isPaused ? 'paused' : 'recording';
+          if (ping.sessionId) bg.sessionId = ping.sessionId;
+        } else {
+          bg.state = 'armed';
+          bg.sessionId = null;
+        }
+        persistSessionState();
+      }
+    }
+  } catch {
+    // ignore hydration errors
+  }
+  updateExtensionBadge();
+})();
 
 function getElapsedMs(): number {
   if (bg.state === 'recording') {
@@ -57,12 +182,16 @@ function getElapsedMs(): number {
 function buildStatus(senderTabId?: number): RecorderStatus {
   const isDifferentTab =
     senderTabId !== undefined && bg.armedTabId !== null && bg.armedTabId !== senderTabId;
+  const activeTabMatchesArmed =
+    bg.armedTabId === null || bg.activeTabId === null || bg.activeTabId === bg.armedTabId;
   return {
     ok: true,
     version: VERSION,
     state: bg.state,
     armed: bg.armedTabId !== null && bg.state !== 'idle' && !isDifferentTab,
     tabId: bg.armedTabId,
+    armedOrigin: bg.armedOrigin,
+    activeTabMatchesArmed,
     sessionId: bg.sessionId,
     elapsedMs: getElapsedMs(),
     eventCount: bg.events.length,
@@ -77,6 +206,8 @@ function buildStatus(senderTabId?: number): RecorderStatus {
 }
 
 function broadcastState(): void {
+  persistSessionState();
+  updateExtensionBadge();
   chrome.runtime
     .sendMessage({
       type: 'STATE_BROADCAST',
@@ -89,17 +220,12 @@ function broadcastState(): void {
 }
 
 async function ensureOffscreenDocument(): Promise<void> {
-  const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_PATH);
-  const existing = await chrome.runtime.getContexts({
-    contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
-    documentUrls: [offscreenUrl],
-  });
-  if (existing.length > 0) return;
+  if (await hasExistingOffscreen()) return;
 
   await chrome.offscreen.createDocument({
     url: OFFSCREEN_PATH,
     reasons: [chrome.offscreen.Reason.USER_MEDIA, chrome.offscreen.Reason.BLOBS],
-    justification: 'Capture tab video stream, composite spring zoom canvas, and encode video/GIF.',
+    justification: 'Capture tab video stream, persist chunked drafts, and encode video/GIF.',
   });
 }
 
@@ -117,6 +243,14 @@ async function sendToOffscreen<T = Record<string, unknown>>(
 
 async function armTab(tabId: number, autoStart = false): Promise<ActionResult> {
   try {
+    let tabOrigin: string | null = null;
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      tabOrigin = safeOrigin(tab.url);
+    } catch {
+      // ignore
+    }
+
     const streamId = await new Promise<string>((resolve, reject) => {
       chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (id) => {
         if (chrome.runtime.lastError || !id) {
@@ -142,6 +276,8 @@ async function armTab(tabId: number, autoStart = false): Promise<ActionResult> {
     }
 
     bg.armedTabId = tabId;
+    bg.armedOrigin = tabOrigin;
+    bg.activeTabId = tabId;
     bg.state = 'armed';
     broadcastState();
 
@@ -152,7 +288,7 @@ async function armTab(tabId: number, autoStart = false): Promise<ActionResult> {
     return {
       ok: true,
       state: bg.state,
-      message: 'Tab armed for AI & manual recording (persists across navigations).',
+      message: 'Tab armed for AI & manual recording (scoped to authorized tab & origin).',
     };
   } catch (err) {
     return {
@@ -182,7 +318,7 @@ async function startRecording(options?: Partial<RecordingConfig>): Promise<Actio
     };
   }
 
-  let tabTitle = 'Ego Demo Recording';
+  let tabTitle = 'Wosix Demo Recording';
   let tabUrl = '';
   let viewportWidth: number | undefined;
   let viewportHeight: number | undefined;
@@ -190,6 +326,7 @@ async function startRecording(options?: Partial<RecordingConfig>): Promise<Actio
     const tab = await chrome.tabs.get(bg.armedTabId);
     tabTitle = tab.title || tabTitle;
     tabUrl = tab.url || tabUrl;
+    bg.armedOrigin = safeOrigin(tab.url) ?? bg.armedOrigin;
     if (tab.width && tab.height && tab.width > 0 && tab.height > 0) {
       viewportWidth = tab.width;
       viewportHeight = tab.height;
@@ -332,7 +469,7 @@ async function handleExportVideo(filename?: string, sessionId?: string): Promise
     return { ok: false, error: res?.error || 'Failed to prepare video download' };
   }
   const ext = res.mimeType?.includes('mp4') ? 'mp4' : 'webm';
-  const finalName = filename || `ego-demo-${targetId}.${ext}`;
+  const finalName = filename || `wosix-demo-${targetId}.${ext}`;
   const downloadId = await triggerDownload(res.url, finalName);
   return {
     ok: true,
@@ -361,7 +498,7 @@ async function handleExportGif(
   if (!res?.ok || !res.url) {
     return { ok: false, error: res?.error || 'Failed to encode GIF in offscreen worker' };
   }
-  const finalName = options?.filename || `ego-demo-${targetId}.gif`;
+  const finalName = options?.filename || `wosix-demo-${targetId}.gif`;
   const downloadId = await triggerDownload(res.url, finalName);
   return {
     ok: true,
@@ -393,16 +530,50 @@ function recordAndForwardEvent(rawEvent: InteractionEvent): void {
   broadcastState();
 }
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+/**
+ * Verifies whether a MAIN-world page API call comes from the authorized armed Tab & same Origin (P0-1).
+ */
+function verifyPageApiSender(sender: chrome.runtime.MessageSender): {
+  authorized: boolean;
+  reason?: string;
+} {
+  const senderTabId = sender.tab?.id;
+  if (senderTabId === undefined || bg.armedTabId === null || senderTabId !== bg.armedTabId) {
+    return { authorized: false, reason: 'PAGE_API_UNAUTHORIZED_TAB' };
+  }
+  const senderOrigin = safeOrigin(sender.url || sender.tab?.url);
+  if (bg.armedOrigin && senderOrigin && senderOrigin !== bg.armedOrigin) {
+    return { authorized: false, reason: 'PAGE_API_ORIGIN_MISMATCH' };
+  }
+  return { authorized: true };
+}
+
+// Multi-tab guard (P1-5): track active tab changes and rescue recording if armed tab closes
+chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  await readyPromise;
+  bg.activeTabId = tabId;
+  if (bg.state === 'recording' || bg.state === 'paused') {
+    broadcastState();
+  }
+});
+
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  await readyPromise;
   if (tabId === bg.armedTabId) {
+    // Rescue active recording before releasing stream so footage is never lost (P1-5)
+    if (bg.state === 'recording' || bg.state === 'paused') {
+      await stopRecording(false).catch(() => {});
+    }
     bg.armedTabId = null;
+    bg.armedOrigin = null;
     bg.state = 'idle';
-    sendToOffscreen('OFFSCREEN_RELEASE_STREAM').catch(() => {});
+    await sendToOffscreen('OFFSCREEN_RELEASE_STREAM').catch(() => {});
     broadcastState();
   }
 });
 
 chrome.commands.onCommand.addListener(async (command) => {
+  await readyPromise;
   if (command !== 'toggle-recording') return;
   const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!activeTab?.id) return;
@@ -420,9 +591,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.target === 'offscreen') return false;
 
   (async () => {
+    await readyPromise;
+
     switch (message?.type) {
       case 'INTERACTION_EVENT': {
-        if (bg.armedTabId !== null && sender.tab?.id && sender.tab.id !== bg.armedTabId) {
+        if (bg.armedTabId === null || sender.tab?.id !== bg.armedTabId) {
           sendResponse({ ok: true, ignored: true });
           return;
         }
@@ -433,6 +606,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case 'UI_GET_STATUS': {
         sendResponse({ status: buildStatus(), recentEvents: bg.events.slice(-40) });
+        return;
+      }
+
+      case 'UI_FOCUS_ARMED_TAB': {
+        if (bg.armedTabId !== null) {
+          await chrome.tabs.update(bg.armedTabId, { active: true }).catch(() => {});
+        }
+        sendResponse({ ok: true });
         return;
       }
 
@@ -475,6 +656,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case 'UI_DISARM': {
         bg.armedTabId = null;
+        bg.armedOrigin = null;
         bg.state = 'idle';
         await sendToOffscreen('OFFSCREEN_RELEASE_STREAM').catch(() => {});
         broadcastState();
@@ -517,16 +699,57 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'AI_CONTROL': {
         const action = message.action as string;
         const payload = (message.payload ?? {}) as Record<string, unknown>;
-        const senderTabId = sender.tab?.id;
-        const isWrongTab =
-          senderTabId !== undefined && bg.armedTabId !== null && senderTabId !== bg.armedTabId;
+        const auth = verifyPageApiSender(sender);
 
+        // Unauthorized web pages get minimal redacted status and zero write/read privileges (P0-1)
         if (action === 'getStatus') {
-          sendResponse(buildStatus(senderTabId));
+          if (!auth.authorized) {
+            sendResponse({
+              ok: true,
+              version: VERSION,
+              state: 'idle',
+              armed: false,
+              tabId: null,
+              sessionId: null,
+              elapsedMs: 0,
+              eventCount: 0,
+              config: DEFAULT_RECORDING_CONFIG,
+              lastSessionId: null,
+              hint: auth.reason || 'ARM_REQUIRED_OR_USE_CDP_FALLBACK',
+            });
+            return;
+          }
+          sendResponse(buildStatus(sender.tab?.id));
           return;
         }
+
+        if (!auth.authorized) {
+          sendResponse({
+            ok: false,
+            state: 'idle',
+            error: 'Page API call rejected: this tab/origin is not authorized.',
+            hint: auth.reason || 'PAGE_API_UNAUTHORIZED',
+          });
+          return;
+        }
+
+        // High-privilege exfiltration/download actions require explicit enablePageApi opt-in
+        const highPrivActions = new Set(['getTimeline', 'exportVideo', 'exportGif']);
+        if (highPrivActions.has(action) && !bg.config.enablePageApi) {
+          sendResponse({
+            ok: false,
+            state: bg.state,
+            error: 'Page API export/timeline access is disabled by default for security.',
+            hint: 'ENABLE_PAGE_API_IN_EXTENSION_SETTINGS',
+          });
+          return;
+        }
+
         if (action === 'configure') {
-          bg.config = await saveRecordingConfig(payload as Partial<RecordingConfig>);
+          const safePartial = { ...(payload as Partial<RecordingConfig>) };
+          // Prevent page scripts from self-escalating enablePageApi
+          delete safePartial.enablePageApi;
+          bg.config = await saveRecordingConfig(safePartial);
           if (bg.armedTabId !== null) {
             await sendToOffscreen('OFFSCREEN_UPDATE_CONFIG', { config: bg.config }).catch(() => {});
           }
@@ -535,16 +758,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
         if (action === 'start') {
-          if (isWrongTab) {
-            sendResponse({
-              ok: false,
-              state: bg.state,
-              error: `Recorder is armed on tab ${bg.armedTabId}, not current tab ${senderTabId}. Please re-arm on this tab.`,
-              hint: 'ARMED_ON_OTHER_TAB',
-            });
-            return;
-          }
-          sendResponse(await startRecording(payload as Partial<RecordingConfig>));
+          const safeOpts = { ...(payload as Partial<RecordingConfig>) };
+          delete safeOpts.enablePageApi;
+          sendResponse(await startRecording(safeOpts));
           return;
         }
         if (action === 'pause') {
@@ -560,10 +776,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
         if (action === 'focus') {
-          if (isWrongTab) {
-            sendResponse({ ok: false, state: bg.state, hint: 'ARMED_ON_OTHER_TAB' });
-            return;
-          }
           recordAndForwardEvent({
             id: `ai_${Date.now()}`,
             timestampMs: getElapsedMs(),
@@ -573,17 +785,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
         if (action === 'resetZoom') {
-          if (bg.armedTabId !== null && !isWrongTab) {
-            await sendToOffscreen('OFFSCREEN_RESET_ZOOM').catch(() => {});
-          }
+          await sendToOffscreen('OFFSCREEN_RESET_ZOOM').catch(() => {});
           sendResponse({ ok: true, state: bg.state });
           return;
         }
         if (action === 'caption') {
-          if (isWrongTab) {
-            sendResponse({ ok: false, state: bg.state, hint: 'ARMED_ON_OTHER_TAB' });
-            return;
-          }
           recordAndForwardEvent({
             id: `cap_${Date.now()}`,
             type: 'caption',
@@ -597,10 +803,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
         if (action === 'mark') {
-          if (isWrongTab) {
-            sendResponse({ ok: false, state: bg.state, hint: 'ARMED_ON_OTHER_TAB' });
-            return;
-          }
           recordAndForwardEvent({
             id: `mk_${Date.now()}`,
             type: 'marker',

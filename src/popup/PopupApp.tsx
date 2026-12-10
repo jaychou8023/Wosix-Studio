@@ -399,6 +399,25 @@ export const PopupApp: React.FC = () => {
             步骤字幕条
           </label>
         </div>
+
+        <label
+          className="row"
+          style={{
+            cursor: 'pointer',
+            fontSize: 11.5,
+            paddingTop: 6,
+            borderTop: '1px solid var(--border)',
+            color: config.enablePageApi ? '#fbbf24' : 'var(--text-1)',
+          }}
+          title="默认关闭以防止恶意网页读取录屏或导出文件；仅在使用页面脚本自动化联调时开启"
+        >
+          <input
+            type="checkbox"
+            checked={Boolean(config.enablePageApi)}
+            onChange={(e) => updateConfig({ enablePageApi: e.target.checked })}
+          />
+          允许授权页脚本调用高权限 API
+        </label>
       </div>
 
       <div className="grid-2">

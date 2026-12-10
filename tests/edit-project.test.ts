@@ -219,4 +219,36 @@ describe('Studio 2.0 EditProject (EDL), TimelineMapper & AI Ops', () => {
     expect(res!.project.clips[0].speed).toBe(2);
     expect(res!.project.clips[0].sourceStartMs).toBe(3000);
   });
+
+  it('automatically creates privacy blur annotations for sensitive input events (P0-2)', () => {
+    const events: InteractionEvent[] = [
+      {
+        id: 'sec_1',
+        type: 'input',
+        timestampMs: 1200,
+        normX: 0.4,
+        normY: 0.3,
+        normRect: { x: 0.3, y: 0.25, width: 0.2, height: 0.06 },
+        label: '[敏感输入]',
+        sensitive: true,
+      },
+    ];
+    const proj = createInitialEditProject({
+      sessionId: 's_privacy',
+      durationMs: 6000,
+      events,
+      isRawCapture: true,
+    });
+    expect(proj.annotations.length).toBe(1);
+    expect(proj.annotations[0].type).toBe('blur');
+    expect(proj.annotations[0].blurPx).toBeGreaterThanOrEqual(16);
+    expect(proj.annotations[0].normRect).toEqual({ x: 0.3, y: 0.25, width: 0.2, height: 0.06 });
+  });
+
+  it('picks resolution-appropriate H.264 codec levels for 1080p, 2K, and 4K (P1-7)', async () => {
+    const { pickH264CodecProfiles } = await import('../src/core/video-exporter');
+    expect(pickH264CodecProfiles(1920, 1080)[0]).toBe('avc1.640028');
+    expect(pickH264CodecProfiles(2560, 1440)[0]).toBe('avc1.640032');
+    expect(pickH264CodecProfiles(3840, 2160)[0]).toBe('avc1.640033');
+  });
 });

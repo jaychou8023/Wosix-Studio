@@ -133,6 +133,32 @@ export const SidePanelApp: React.FC = () => {
           <strong>{status?.eventCount ?? 0}</strong>
         </div>
 
+        {/* Multi-Tab Recording Awareness Banner (P1-5) */}
+        {status?.armed && status.activeTabMatchesArmed === false && (
+          <div
+            style={{
+              padding: '7px 9px',
+              borderRadius: 7,
+              background: 'rgba(245, 158, 11, 0.14)',
+              border: '1px solid rgba(245, 158, 11, 0.4)',
+              fontSize: 11.5,
+              color: '#fbbf24',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <span>正在后台捕获原授权标签页</span>
+            <button
+              style={{ padding: '3px 8px', fontSize: 11 }}
+              onClick={() => chrome.runtime.sendMessage({ type: 'UI_FOCUS_ARMED_TAB' })}
+            >
+              切回录制页
+            </button>
+          </div>
+        )}
+
         <div className="grid-2" style={{ marginTop: 4 }}>
           {state === 'idle' && (
             <>

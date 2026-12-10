@@ -347,6 +347,32 @@ export function createInitialEditProject(params: {
     }
   }
 
+  // Auto-generate privacy blur masks for sensitive fields detected during capture (P0-2)
+  const annotations: AnnotationItem[] = [];
+  if (params.isRawCapture !== false) {
+    const sensitiveEvents = params.events.filter((e) => e.sensitive && e.normRect);
+    for (const ev of sensitiveEvents) {
+      const rect = ev.normRect!;
+      const alreadyCovered = annotations.some(
+        (a) =>
+          a.type === 'blur' &&
+          Math.abs(a.normRect.x - rect.x) < 0.04 &&
+          Math.abs(a.normRect.y - rect.y) < 0.04
+      );
+      if (!alreadyCovered) {
+        annotations.push({
+          id: `blur_auto_${annotations.length + 1}`,
+          type: 'blur',
+          startMs: 0,
+          endMs: safeDuration,
+          normRect: rect,
+          blurPx: 18,
+          label: '自动隐私打码（敏感输入）',
+        });
+      }
+    }
+  }
+
   return {
     version: '2.0',
     sessionId: params.sessionId,
@@ -356,7 +382,7 @@ export function createInitialEditProject(params: {
     clips,
     zooms,
     captions,
-    annotations: [],
+    annotations,
     audioClips: [],
     style: createDefaultCanvasStyle(cfg),
   };

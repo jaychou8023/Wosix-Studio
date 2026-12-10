@@ -1,6 +1,6 @@
 {
   "name": "ego-video-recorder",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "type": "module",
   "description": "AI-friendly Web demo recorder Chrome MV3 extension with Screen Studio style spring zoom, Cherry-Pick GIF studio, and dual-mode ego-browser bridge",

@@ -24,6 +24,8 @@ export interface RecordingConfig {
   aiSpeed: number;
   framePadding: number;
   backgroundGradient: [string, string];
+  /** Explicit opt-in for MAIN-world page API automation (defaults to false for security) */
+  enablePageApi?: boolean;
 }
 
 export interface NormRect {
@@ -55,6 +57,8 @@ export interface InteractionEvent {
   selector?: string;
   viewportWidth?: number;
   viewportHeight?: number;
+  /** Marks password/token/private inputs so labels are redacted and Studio auto-suggests blur */
+  sensitive?: boolean;
 }
 
 export type RecorderState = 'idle' | 'armed' | 'recording' | 'paused' | 'processing';
@@ -70,6 +74,8 @@ export interface RecorderStatus {
   eventCount: number;
   config: RecordingConfig;
   lastSessionId: string | null;
+  armedOrigin?: string | null;
+  activeTabMatchesArmed?: boolean;
   hint?: string;
 }
 
@@ -151,6 +157,25 @@ export interface RecordingSessionMeta {
 
 export interface RecordingSessionRecord extends RecordingSessionMeta {
   videoBlob: Blob;
+}
+
+export interface DraftSessionMeta {
+  id: string;
+  title: string;
+  url: string;
+  createdAt: number;
+  updatedAt: number;
+  durationMs: number;
+  width: number;
+  height: number;
+  mimeType: string;
+  chunkCount: number;
+  sizeBytes: number;
+  config: RecordingConfig;
+  events: InteractionEvent[];
+  cursorTrack?: CursorSample[];
+  viewportWidth?: number;
+  viewportHeight?: number;
 }
 
 export interface CameraState {
@@ -250,6 +275,7 @@ export const DEFAULT_RECORDING_CONFIG: RecordingConfig = {
   aiSpeed: 1.0,
   framePadding: 28,
   backgroundGradient: ['#0f172a', '#1e1b4b'],
+  enablePageApi: false,
 };
 
 export const DEFAULT_GIF_OPTIONS: GifExportOptions = {

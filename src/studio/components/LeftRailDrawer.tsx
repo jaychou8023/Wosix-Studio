@@ -3,10 +3,13 @@ import {
   EyeOff,
   Film,
   Focus,
+  HardDrive,
   Mic,
   Palette,
+  RotateCcw,
   Scissors,
   Send,
+  ShieldAlert,
   Sparkles,
   Trash2,
   Type,
@@ -14,7 +17,7 @@ import {
 } from 'lucide-react';
 import { DetectedIdleSpan } from '../../core/ai-editor-ops';
 import { AudioClip, EditProject } from '../../shared/edit-project';
-import { RecordingSessionMeta } from '../../shared/types';
+import { DraftSessionMeta, RecordingSessionMeta } from '../../shared/types';
 import { StudioSelection } from './MultiTrackTimeline';
 import { VoiceoverPanel } from './VoiceoverPanel';
 
@@ -24,11 +27,16 @@ interface LeftRailDrawerProps {
   activeTab: RailTab | null;
   onSelectTab: (tab: RailTab) => void;
   sessions: RecordingSessionMeta[];
+  drafts: DraftSessionMeta[];
+  storageSummary: string | null;
   activeSessionId: string | null;
   project: EditProject | null;
   pendingIdleSpans: DetectedIdleSpan[];
   onLoadSession: (id: string) => void;
   onDeleteSession: (id: string) => void;
+  onClearAllSessions: () => void;
+  onRecoverDraft: (draftId: string) => void;
+  onDiscardDraft: (draftId: string) => void;
   onDetectIdleSpans: () => void;
   onAcceptAllIdle: (mode: 'cut' | 'speedup') => void;
   onClearIdleSpans: () => void;
@@ -56,11 +64,16 @@ export const LeftRailDrawer: React.FC<LeftRailDrawerProps> = React.memo(({
   activeTab,
   onSelectTab,
   sessions,
+  drafts,
+  storageSummary,
   activeSessionId,
   project,
   pendingIdleSpans,
   onLoadSession,
   onDeleteSession,
+  onClearAllSessions,
+  onRecoverDraft,
+  onDiscardDraft,
   onDetectIdleSpans,
   onAcceptAllIdle,
   onClearIdleSpans,
@@ -77,6 +90,7 @@ export const LeftRailDrawer: React.FC<LeftRailDrawerProps> = React.memo(({
   onNotify,
 }) => {
   const [prompt, setPrompt] = useState('');
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
 
   const railItems: Array<{ id: RailTab; label: string; icon: React.ReactNode }> = [
     { id: 'media', label: '媒体', icon: <Film size={16} /> },
@@ -108,9 +122,23 @@ export const LeftRailDrawer: React.FC<LeftRailDrawerProps> = React.memo(({
             className={`studio-rail-item ${activeTab === item.id ? 'active' : ''}`}
             onClick={() => onSelectTab(item.id)}
             title={`${item.label}（再次点击收起抽屉）`}
+            style={{ position: 'relative' }}
           >
             {item.icon}
             <span>{item.label}</span>
+            {item.id === 'media' && drafts.length > 0 && (
+              <span
+                style={{
+                  position: 'absolute',
+                  top: 6,
+                  right: 8,
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  background: '#f59e0b',
+                }}
+              />
+            )}
           </button>
         ))}
       </nav>
@@ -122,7 +150,85 @@ export const LeftRailDrawer: React.FC<LeftRailDrawerProps> = React.memo(({
             <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10, height: '100%' }}>
               <div className="between">
                 <strong style={{ fontSize: 12.5 }}>项目媒体 ({sessions.length})</strong>
+                {storageSummary && (
+                  <span
+                    style={{
+                      fontSize: 10,
+                      color: 'var(--text-muted)',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 3,
+                    }}
+                    title="本地 IndexedDB 存储占用"
+                  >
+                    <HardDrive size={11} /> {storageSummary}
+                  </span>
+                )}
               </div>
+
+              {/* Unfinished / Crash-Recovered Drafts */}
+              {drafts.length > 0 && (
+                <div
+                  style={{
+                    padding: 9,
+                    borderRadius: 9,
+                    background: 'rgba(245, 158, 11, 0.1)',
+                    border: '1px solid rgba(245, 158, 11, 0.35)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <div className="row" style={{ gap: 5, fontSize: 11.5, color: '#fbbf24' }}>
+                    <RotateCcw size={12} />
+                    <strong>发现 {drafts.length} 条异常中断草稿</strong>
+                  </div>
+                  {drafts.map((d) => (
+                    <div
+                      key={d.id}
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 4,
+                        paddingTop: 4,
+                        borderTop: '1px solid rgba(245, 158, 11, 0.2)',
+                      }}
+                    >
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: 'var(--text-primary)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {d.title || d.id}
+                      </div>
+                      <div className="between" style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                        <span>{d.chunkCount} 分片 · {formatDur(d.durationMs)}</span>
+                        <div className="row" style={{ gap: 4 }}>
+                          <button
+                            className="studio-icon-btn active"
+                            style={{ padding: '2px 6px', fontSize: 10.5 }}
+                            onClick={() => onRecoverDraft(d.id)}
+                          >
+                            恢复
+                          </button>
+                          <button
+                            className="studio-icon-btn"
+                            style={{ padding: '2px 5px', fontSize: 10.5 }}
+                            onClick={() => onDiscardDraft(d.id)}
+                          >
+                            丢弃
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {sessions.length === 0 ? (
                   <div style={{ color: 'var(--text-muted)', fontSize: 12, paddingTop: 24, textAlign: 'center' }}>
@@ -181,6 +287,46 @@ export const LeftRailDrawer: React.FC<LeftRailDrawerProps> = React.memo(({
                   })
                 )}
               </div>
+
+              {/* Privacy Wipe All Local Recordings */}
+              {sessions.length > 0 && (
+                <div style={{ borderTop: '1px solid var(--border-hairline)', paddingTop: 8 }}>
+                  {confirmClearAll ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div style={{ fontSize: 11, color: '#fda4af' }}>
+                        确认清空全部未打码原片与配音？此操作不可撤销。
+                      </div>
+                      <div className="grid-2">
+                        <button
+                          className="danger"
+                          style={{ padding: '5px 8px', fontSize: 11 }}
+                          onClick={() => {
+                            setConfirmClearAll(false);
+                            onClearAllSessions();
+                          }}
+                        >
+                          确认清空
+                        </button>
+                        <button
+                          className="studio-icon-btn"
+                          style={{ padding: '5px 8px', fontSize: 11, justifyContent: 'center' }}
+                          onClick={() => setConfirmClearAll(false)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      className="studio-icon-btn"
+                      style={{ width: '100%', justifyContent: 'center', fontSize: 11, color: '#fca5a5' }}
+                      onClick={() => setConfirmClearAll(true)}
+                    >
+                      <ShieldAlert size={12} /> 一键清空本地原片
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

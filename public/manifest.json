@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Wosix Studio 2.0",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Wosix Studio 2.0 — AI-friendly Web demo recorder with Screen Studio style spring zoom, Cherry-Pick GIF studio, and ego-browser protocol.",
   "icons": {
     "16": "icons/icon16.png",

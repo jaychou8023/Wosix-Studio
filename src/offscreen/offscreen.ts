@@ -1,5 +1,12 @@
 import { computeContentRect } from '../core/camera-engine';
-import { getRecordingSession, saveRecordingSession } from '../core/storage';
+import {
+  appendRecordingChunk,
+  deleteDraftSession,
+  getRecordingSession,
+  readRecordingChunks,
+  saveDraftSessionMeta,
+  saveRecordingSession,
+} from '../core/storage';
 import { createInitialEditProject } from '../shared/edit-project';
 import {
   CursorSample,
@@ -11,18 +18,25 @@ import {
   resolveDimensions,
 } from '../shared/types';
 
+const MAX_CURSOR_SAMPLES = 18000;
+
 let tabStream: MediaStream | null = null;
 let mediaRecorder: MediaRecorder | null = null;
-let recordedChunks: Blob[] = [];
 let renderTimer: number | null = null;
 let currentConfig: RecordingConfig = { ...DEFAULT_RECORDING_CONFIG };
 let cursorTrack: CursorSample[] = [];
+let draftEvents: InteractionEvent[] = [];
 let latestViewportWidth: number | undefined;
 let latestViewportHeight: number | undefined;
+let chunkSeq = 0;
+let totalChunkBytes = 0;
+let pendingChunkWrites: Promise<void> = Promise.resolve();
+
 let activeMeta: {
   sessionId: string;
   title: string;
   url: string;
+  createdAt: number;
   startedAt: number;
   width: number;
   height: number;
@@ -108,6 +122,8 @@ async function startRecording(payload: {
   sessionId: string;
   title: string;
   url: string;
+  viewportWidth?: number;
+  viewportHeight?: number;
   config: RecordingConfig;
 }): Promise<{ ok: boolean; error?: string }> {
   if (!tabStream) {
@@ -116,8 +132,12 @@ async function startRecording(payload: {
 
   currentConfig = { ...DEFAULT_RECORDING_CONFIG, ...payload.config };
   cursorTrack = [];
-  latestViewportWidth = undefined;
-  latestViewportHeight = undefined;
+  draftEvents = [];
+  latestViewportWidth = payload.viewportWidth;
+  latestViewportHeight = payload.viewportHeight;
+  chunkSeq = 0;
+  totalChunkBytes = 0;
+  pendingChunkWrites = Promise.resolve();
 
   const srcW = videoEl.videoWidth || 1920;
   const srcH = videoEl.videoHeight || 1080;
@@ -127,25 +147,44 @@ async function startRecording(payload: {
   canvasEl.height = dims.height;
 
   const mimeType = pickBestMimeType(currentConfig.format);
-  recordedChunks = [];
-
   const canvasStream = canvasEl.captureStream(currentConfig.fps);
   if (currentConfig.captureAudio) {
     tabStream.getAudioTracks().forEach((track) => canvasStream.addTrack(track));
   }
 
+  const now = Date.now();
   const startedAt = performance.now();
   activeMeta = {
     sessionId: payload.sessionId,
     title: payload.title,
     url: payload.url,
+    createdAt: now,
     startedAt,
     width: dims.width,
     height: dims.height,
     mimeType,
   };
 
-  // Studio 2.0 Non-Destructive Capture: record clean full-bleed raw frames (black bars stripped)
+  // Persist initial crash-recovery draft metadata immediately (P0-3)
+  await saveDraftSessionMeta({
+    id: payload.sessionId,
+    title: payload.title,
+    url: payload.url,
+    createdAt: now,
+    updatedAt: now,
+    durationMs: 0,
+    width: dims.width,
+    height: dims.height,
+    mimeType,
+    chunkCount: 0,
+    sizeBytes: 0,
+    config: currentConfig,
+    events: [],
+    cursorTrack: [],
+    viewportWidth: latestViewportWidth,
+    viewportHeight: latestViewportHeight,
+  }).catch(() => {});
+
   const renderRawTick = () => {
     const vW = videoEl.videoWidth || srcW;
     const vH = videoEl.videoHeight || srcH;
@@ -174,13 +213,41 @@ async function startRecording(payload: {
     videoBitsPerSecond: Math.round(currentConfig.bitrateMbps * 1_000_000),
   });
 
+  // Stream chunks directly to IndexedDB every 2s to cap RAM usage and survive crashes (P0-3 & P1-4)
   mediaRecorder.ondataavailable = (ev) => {
-    if (ev.data && ev.data.size > 0) {
-      recordedChunks.push(ev.data);
+    if (ev.data && ev.data.size > 0 && activeMeta) {
+      const seq = chunkSeq++;
+      const chunkBlob = ev.data;
+      const metaSnapshot = activeMeta;
+      totalChunkBytes += chunkBlob.size;
+
+      pendingChunkWrites = pendingChunkWrites
+        .then(async () => {
+          await appendRecordingChunk(metaSnapshot.sessionId, seq, chunkBlob);
+          await saveDraftSessionMeta({
+            id: metaSnapshot.sessionId,
+            title: metaSnapshot.title,
+            url: metaSnapshot.url,
+            createdAt: metaSnapshot.createdAt,
+            updatedAt: Date.now(),
+            durationMs: Math.max(200, Math.round(performance.now() - metaSnapshot.startedAt)),
+            width: metaSnapshot.width,
+            height: metaSnapshot.height,
+            mimeType: metaSnapshot.mimeType,
+            chunkCount: seq + 1,
+            sizeBytes: totalChunkBytes,
+            config: currentConfig,
+            events: draftEvents.slice(-500),
+            cursorTrack: cursorTrack.slice(-MAX_CURSOR_SAMPLES),
+            viewportWidth: latestViewportWidth,
+            viewportHeight: latestViewportHeight,
+          });
+        })
+        .catch(() => {});
     }
   };
 
-  mediaRecorder.start(250);
+  mediaRecorder.start(2000);
   return { ok: true };
 }
 
@@ -199,14 +266,12 @@ async function stopRecording(events: InteractionEvent[]): Promise<{
   const meta = activeMeta;
   const recorder = mediaRecorder;
 
-  const blob = await new Promise<Blob>((resolve) => {
-    recorder.onstop = () => {
-      resolve(new Blob(recordedChunks, { type: meta.mimeType }));
-    };
+  await new Promise<void>((resolve) => {
+    recorder.onstop = () => resolve();
     if (recorder.state !== 'inactive') {
       recorder.stop();
     } else {
-      resolve(new Blob(recordedChunks, { type: meta.mimeType }));
+      resolve();
     }
   });
 
@@ -214,11 +279,17 @@ async function stopRecording(events: InteractionEvent[]): Promise<{
   mediaRecorder = null;
   activeMeta = null;
 
+  // Wait for final chunk IndexedDB writes to finish, then assemble Blob from IDB
+  await pendingChunkWrites;
+  const persistedChunks = await readRecordingChunks(meta.sessionId);
+  const blob = new Blob(persistedChunks, { type: meta.mimeType });
+
   const durationMs = Math.max(200, Math.round(performance.now() - meta.startedAt));
+  const mergedEvents = events.length > 0 ? events : draftEvents;
   const editProject = createInitialEditProject({
     sessionId: meta.sessionId,
     durationMs,
-    events,
+    events: mergedEvents,
     config: currentConfig,
     viewportWidth: latestViewportWidth,
     viewportHeight: latestViewportHeight,
@@ -229,14 +300,14 @@ async function stopRecording(events: InteractionEvent[]): Promise<{
     id: meta.sessionId,
     title: meta.title,
     url: meta.url,
-    createdAt: Date.now(),
+    createdAt: meta.createdAt,
     durationMs,
     width: meta.width,
     height: meta.height,
     mimeType: meta.mimeType,
     sizeBytes: blob.size,
     config: currentConfig,
-    events,
+    events: mergedEvents,
     isRawCapture: true,
     cursorTrack: [...cursorTrack],
     viewportWidth: latestViewportWidth,
@@ -244,6 +315,9 @@ async function stopRecording(events: InteractionEvent[]): Promise<{
     editProject,
     videoBlob: blob,
   });
+
+  // Clean up temporary draft chunks now that final session is persisted
+  await deleteDraftSession(meta.sessionId).catch(() => {});
 
   return {
     ok: true,
@@ -270,96 +344,100 @@ async function encodeSessionGifHeadless(
   const srcUrl = URL.createObjectURL(session.videoBlob);
   tempVideo.src = srcUrl;
 
-  await new Promise<void>((resolve, reject) => {
-    tempVideo.onloadedmetadata = () => resolve();
-    tempVideo.onerror = () => reject(new Error('Failed to load recorded video for GIF export'));
-  });
-
-  const durationMs =
-    Number.isFinite(tempVideo.duration) && tempVideo.duration > 0
-      ? tempVideo.duration * 1000
-      : session.durationMs;
-
-  const timestamps: number[] = [];
-  const delays: number[] = [];
-
-  if (opts.mode === 'frames' && opts.frameTimestampsMs?.length) {
-    for (let i = 0; i < opts.frameTimestampsMs.length; i++) {
-      timestamps.push(Math.min(durationMs, Math.max(0, opts.frameTimestampsMs[i])));
-      delays.push(opts.frameDelaysMs?.[i] ?? opts.frameDelayMs ?? Math.round(1000 / opts.fps));
-    }
-  } else {
-    const startMs = Math.max(0, opts.startMs ?? 0);
-    const endMs = Math.min(durationMs, opts.endMs ?? durationMs);
-    const stepMs = (1000 / Math.max(1, opts.fps)) * Math.max(0.25, opts.speed);
-    const frameDelay = Math.max(20, Math.round(1000 / Math.max(1, opts.fps)));
-    for (let t = startMs; t <= endMs; t += stepMs) {
-      timestamps.push(t);
-      delays.push(frameDelay);
-      if (timestamps.length >= 240) break;
-    }
-  }
-
-  const outW = Math.max(160, Math.min(1280, Math.round(opts.width)));
-  const aspect =
-    (tempVideo.videoWidth || session.width || 16) / (tempVideo.videoHeight || session.height || 9);
-  const outH = Math.max(90, Math.round(outW / aspect));
-
-  const scratch = document.createElement('canvas');
-  scratch.width = outW;
-  scratch.height = outH;
-  const sctx = scratch.getContext('2d', { willReadFrequently: true })!;
-
-  const frames: Array<{ rgba: Uint8ClampedArray; width: number; height: number; delayMs: number }> = [];
-
-  for (let i = 0; i < timestamps.length; i++) {
-    tempVideo.currentTime = timestamps[i] / 1000;
-    await new Promise<void>((resolve) => {
-      const onSeeked = () => {
-        tempVideo.removeEventListener('seeked', onSeeked);
-        resolve();
-      };
-      tempVideo.addEventListener('seeked', onSeeked, { once: true });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      tempVideo.onloadedmetadata = () => resolve();
+      tempVideo.onerror = () => reject(new Error('Failed to load recorded video for GIF export'));
     });
-    sctx.drawImage(tempVideo, 0, 0, outW, outH);
-    const img = sctx.getImageData(0, 0, outW, outH);
-    frames.push({
-      rgba: img.data,
-      width: outW,
-      height: outH,
-      delayMs: delays[i],
-    });
-  }
 
-  URL.revokeObjectURL(srcUrl);
+    const durationMs =
+      Number.isFinite(tempVideo.duration) && tempVideo.duration > 0
+        ? tempVideo.duration * 1000
+        : session.durationMs;
 
-  const gifBytes = await new Promise<Uint8Array>((resolve, reject) => {
-    const worker = new Worker(chrome.runtime.getURL('gif-worker.js'));
-    worker.onmessage = (ev) => {
-      const data = ev.data as { type: string; bytes?: Uint8Array; error?: string };
-      if (data.type === 'done' && data.bytes) {
-        worker.terminate();
-        resolve(data.bytes);
-      } else if (data.type === 'error') {
-        worker.terminate();
-        reject(new Error(data.error || 'GIF worker failed'));
+    const timestamps: number[] = [];
+    const delays: number[] = [];
+
+    if (opts.mode === 'frames' && opts.frameTimestampsMs?.length) {
+      for (let i = 0; i < opts.frameTimestampsMs.length; i++) {
+        timestamps.push(Math.min(durationMs, Math.max(0, opts.frameTimestampsMs[i])));
+        delays.push(opts.frameDelaysMs?.[i] ?? opts.frameDelayMs ?? Math.round(1000 / opts.fps));
       }
-    };
-    worker.onerror = (err) => {
-      worker.terminate();
-      reject(new Error(err.message || 'GIF worker crashed'));
-    };
-    worker.postMessage({
-      frames,
-      maxColors: opts.maxColors,
-      dither: opts.dither,
-      loop: opts.loop,
-    });
-  });
+    } else {
+      const startMs = Math.max(0, opts.startMs ?? 0);
+      const endMs = Math.min(durationMs, opts.endMs ?? durationMs);
+      const stepMs = (1000 / Math.max(1, opts.fps)) * Math.max(0.25, opts.speed);
+      const frameDelay = Math.max(20, Math.round(1000 / Math.max(1, opts.fps)));
+      for (let t = startMs; t <= endMs; t += stepMs) {
+        timestamps.push(t);
+        delays.push(frameDelay);
+        if (timestamps.length >= 240) break;
+      }
+    }
 
-  const gifBlob = new Blob([gifBytes.slice()], { type: 'image/gif' });
-  const gifUrl = URL.createObjectURL(gifBlob);
-  return { ok: true, url: gifUrl, sizeBytes: gifBlob.size };
+    const outW = Math.max(160, Math.min(1280, Math.round(opts.width)));
+    const aspect =
+      (tempVideo.videoWidth || session.width || 16) / (tempVideo.videoHeight || session.height || 9);
+    const outH = Math.max(90, Math.round(outW / aspect));
+
+    const scratch = document.createElement('canvas');
+    scratch.width = outW;
+    scratch.height = outH;
+    const sctx = scratch.getContext('2d', { willReadFrequently: true })!;
+
+    const frames: Array<{ rgba: Uint8ClampedArray; width: number; height: number; delayMs: number }> = [];
+
+    for (let i = 0; i < timestamps.length; i++) {
+      tempVideo.currentTime = timestamps[i] / 1000;
+      await new Promise<void>((resolve) => {
+        const onSeeked = () => {
+          tempVideo.removeEventListener('seeked', onSeeked);
+          resolve();
+        };
+        tempVideo.addEventListener('seeked', onSeeked, { once: true });
+      });
+      sctx.drawImage(tempVideo, 0, 0, outW, outH);
+      const img = sctx.getImageData(0, 0, outW, outH);
+      frames.push({
+        rgba: img.data,
+        width: outW,
+        height: outH,
+        delayMs: delays[i],
+      });
+    }
+
+    const gifBytes = await new Promise<Uint8Array>((resolve, reject) => {
+      const worker = new Worker(chrome.runtime.getURL('gif-worker.js'));
+      worker.onmessage = (ev) => {
+        const data = ev.data as { type: string; bytes?: Uint8Array; error?: string };
+        if (data.type === 'done' && data.bytes) {
+          worker.terminate();
+          resolve(data.bytes);
+        } else if (data.type === 'error') {
+          worker.terminate();
+          reject(new Error(data.error || 'GIF worker failed'));
+        }
+      };
+      worker.onerror = (err) => {
+        worker.terminate();
+        reject(new Error(err.message || 'GIF worker crashed'));
+      };
+      worker.postMessage({
+        frames,
+        maxColors: opts.maxColors,
+        dither: opts.dither,
+        loop: opts.loop,
+      });
+    });
+
+    const gifBlob = new Blob([gifBytes.slice()], { type: 'image/gif' });
+    const gifUrl = URL.createObjectURL(gifBlob);
+    // Auto-revoke download ObjectURL after 60s to prevent memory leaks (P1-4)
+    window.setTimeout(() => URL.revokeObjectURL(gifUrl), 60000);
+    return { ok: true, url: gifUrl, sizeBytes: gifBlob.size };
+  } finally {
+    URL.revokeObjectURL(srcUrl);
+  }
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -368,6 +446,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     const payload = (message.payload ?? {}) as Record<string, unknown>;
     switch (message.type) {
+      case 'OFFSCREEN_PING_STATE':
+        sendResponse({
+          ok: true,
+          hasStream: Boolean(tabStream && tabStream.active),
+          isRecording: Boolean(mediaRecorder && mediaRecorder.state !== 'inactive'),
+          isPaused: Boolean(mediaRecorder && mediaRecorder.state === 'paused'),
+          sessionId: activeMeta?.sessionId ?? null,
+        });
+        return;
+
       case 'OFFSCREEN_INIT_STREAM':
         sendResponse(await initStream(String(payload.streamId), Boolean(payload.captureAudio)));
         return;
@@ -388,6 +476,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
               sessionId: string;
               title: string;
               url: string;
+              viewportWidth?: number;
+              viewportHeight?: number;
               config: RecordingConfig;
             }
           )
@@ -420,15 +510,27 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
         if (activeMeta) {
           const ts = Math.max(0, Math.round(performance.now() - activeMeta.startedAt));
+          if (ev.type !== 'move') {
+            draftEvents.push({ ...ev, timestampMs: ts });
+          }
           if (ev.type === 'move' || ev.type === 'click' || ev.type === 'input' || ev.type === 'ai_focus') {
             const nx = ev.normRect ? ev.normRect.x + ev.normRect.width / 2 : ev.normX;
             const ny = ev.normRect ? ev.normRect.y + ev.normRect.height / 2 : ev.normY;
-            cursorTrack.push({
-              timestampMs: ts,
-              normX: nx,
-              normY: ny,
-              pressed: ev.type === 'click',
-            });
+            const last = cursorTrack[cursorTrack.length - 1];
+            const movedDist = last ? Math.hypot(nx - last.normX, ny - last.normY) : 1;
+            const dt = last ? ts - last.timestampMs : 999;
+            // Spatial-temporal decimation + hard cap to control long-recording memory (P1-4)
+            if (
+              cursorTrack.length < MAX_CURSOR_SAMPLES &&
+              (ev.type === 'click' || movedDist >= 0.0015 || dt >= 120)
+            ) {
+              cursorTrack.push({
+                timestampMs: ts,
+                normX: nx,
+                normY: ny,
+                pressed: ev.type === 'click',
+              });
+            }
           }
         }
         sendResponse({ ok: true });
@@ -451,6 +553,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
         const url = URL.createObjectURL(session.videoBlob);
+        window.setTimeout(() => URL.revokeObjectURL(url), 60000);
         sendResponse({
           ok: true,
           url,
