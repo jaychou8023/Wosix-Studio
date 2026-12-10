@@ -1,0 +1,411 @@
+import type {
+  InteractionEvent,
+  NormRect,
+  RecordingConfig,
+  SpringPreset,
+} from './types';
+
+export type AspectRatioPreset = 'auto' | '16:9' | '4:3' | '1:1' | '9:16';
+
+export interface VideoClip {
+  id: string;
+  sourceStartMs: number;
+  sourceEndMs: number;
+  speed: number; // 0.5 ~ 4.0
+}
+
+export interface ZoomSegment {
+  id: string;
+  startMs: number; // source timeline ms
+  endMs: number;   // source timeline ms
+  normX: number;
+  normY: number;
+  scale: number;
+  springPreset: SpringPreset;
+  sourceEventId?: string;
+  aiGenerated?: boolean;
+}
+
+export interface CaptionItem {
+  id: string;
+  startMs: number; // source timeline ms
+  endMs: number;   // source timeline ms
+  text: string;
+  position: 'bottom' | 'top';
+  fontSize?: number;
+  aiGenerated?: boolean;
+}
+
+export type AnnotationType = 'blur' | 'box' | 'arrow' | 'badge';
+
+export interface AnnotationItem {
+  id: string;
+  type: AnnotationType;
+  startMs: number; // source timeline ms
+  endMs: number;   // source timeline ms
+  normRect: NormRect;
+  color?: string;
+  blurPx?: number;
+  label?: string;
+}
+
+export interface AudioClip {
+  id: string;
+  startMs: number; // output timeline ms
+  durationMs: number;
+  text: string;
+  voice: string;
+  audioBlobKey: string;
+  volume: number; // 0 ~ 1.5
+  peaks?: number[]; // normalized waveform bars (0 ~ 1)
+  linkedCaptionId?: string;
+  aiGenerated?: boolean;
+}
+
+export interface TtsConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  defaultVoice: string;
+}
+
+export const DEFAULT_TTS_CONFIG: TtsConfig = {
+  baseUrl: 'http://192.168.31.240:9000',
+  apiKey: '',
+  model: 'indextts2',
+  defaultVoice: 'voice_01',
+};
+
+export interface CanvasStyle {
+  aspectRatio: AspectRatioPreset;
+  padding: number;
+  borderRadius: number;
+  backgroundGradient: [string, string];
+  showCursor: boolean;
+  cursorScale: number;
+  showCursorTrail: boolean;
+  showRipple: boolean;
+  showFocusRing: boolean;
+  watermarkText?: string;
+}
+
+export interface EditProject {
+  version: '2.0';
+  sessionId: string;
+  sourceDurationMs: number;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  clips: VideoClip[];
+  zooms: ZoomSegment[];
+  captions: CaptionItem[];
+  annotations: AnnotationItem[];
+  audioClips?: AudioClip[];
+  style: CanvasStyle;
+}
+
+export interface MappedOutputPoint {
+  clipIndex: number;
+  clip: VideoClip;
+  sourceMs: number;
+  clipOutputStartMs: number;
+  clipOutputEndMs: number;
+}
+
+export class TimelineMapper {
+  private readonly clips: VideoClip[];
+  private readonly ranges: Array<{
+    clip: VideoClip;
+    clipIndex: number;
+    outStart: number;
+    outEnd: number;
+  }>;
+  private readonly totalOutputMs: number;
+
+  constructor(clips: VideoClip[]) {
+    this.clips = clips.filter((c) => c.sourceEndMs > c.sourceStartMs && c.speed > 0);
+    this.ranges = [];
+    let cursor = 0;
+    for (let i = 0; i < this.clips.length; i++) {
+      const clip = this.clips[i];
+      const dur = (clip.sourceEndMs - clip.sourceStartMs) / clip.speed;
+      this.ranges.push({
+        clip,
+        clipIndex: i,
+        outStart: cursor,
+        outEnd: cursor + dur,
+      });
+      cursor += dur;
+    }
+    this.totalOutputMs = cursor;
+  }
+
+  getTotalOutputDurationMs(): number {
+    return this.totalOutputMs;
+  }
+
+  getClipRanges() {
+    return this.ranges;
+  }
+
+  outputToSource(outputMs: number): MappedOutputPoint | null {
+    if (this.ranges.length === 0) return null;
+    const clamped = Math.min(this.totalOutputMs, Math.max(0, outputMs));
+    for (let i = 0; i < this.ranges.length; i++) {
+      const r = this.ranges[i];
+      const isLast = i === this.ranges.length - 1;
+      if (clamped < r.outEnd || (isLast && clamped <= r.outEnd)) {
+        const localOut = Math.max(0, clamped - r.outStart);
+        const sourceMs = Math.min(
+          r.clip.sourceEndMs,
+          r.clip.sourceStartMs + localOut * r.clip.speed
+        );
+        return {
+          clipIndex: r.clipIndex,
+          clip: r.clip,
+          sourceMs,
+          clipOutputStartMs: r.outStart,
+          clipOutputEndMs: r.outEnd,
+        };
+      }
+    }
+    const last = this.ranges[this.ranges.length - 1];
+    return {
+      clipIndex: last.clipIndex,
+      clip: last.clip,
+      sourceMs: last.clip.sourceEndMs,
+      clipOutputStartMs: last.outStart,
+      clipOutputEndMs: last.outEnd,
+    };
+  }
+
+  sourceToOutput(sourceMs: number): number | null {
+    for (const r of this.ranges) {
+      if (sourceMs >= r.clip.sourceStartMs && sourceMs <= r.clip.sourceEndMs) {
+        return r.outStart + (sourceMs - r.clip.sourceStartMs) / r.clip.speed;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Maps a source interval [startMs, endMs] to visible output intervals (clamped to kept clips).
+   */
+  sourceIntervalToOutputRanges(
+    startMs: number,
+    endMs: number
+  ): Array<{ outStart: number; outEnd: number }> {
+    const out: Array<{ outStart: number; outEnd: number }> = [];
+    for (const r of this.ranges) {
+      const overlapStart = Math.max(startMs, r.clip.sourceStartMs);
+      const overlapEnd = Math.min(endMs, r.clip.sourceEndMs);
+      if (overlapEnd > overlapStart) {
+        out.push({
+          outStart: r.outStart + (overlapStart - r.clip.sourceStartMs) / r.clip.speed,
+          outEnd: r.outStart + (overlapEnd - r.clip.sourceStartMs) / r.clip.speed,
+        });
+      }
+    }
+    return out;
+  }
+}
+
+export function splitClipAtOutputTime(
+  clips: VideoClip[],
+  outputMs: number,
+  minClipMs = 150
+): VideoClip[] {
+  const mapper = new TimelineMapper(clips);
+  const mapped = mapper.outputToSource(outputMs);
+  if (!mapped) return clips;
+
+  const { clip, clipIndex, sourceMs } = mapped;
+  if (
+    sourceMs - clip.sourceStartMs < minClipMs ||
+    clip.sourceEndMs - sourceMs < minClipMs
+  ) {
+    return clips;
+  }
+
+  const left: VideoClip = {
+    ...clip,
+    id: `${clip.id}_a_${Date.now().toString(36).slice(-3)}`,
+    sourceEndMs: Math.round(sourceMs),
+  };
+  const right: VideoClip = {
+    ...clip,
+    id: `${clip.id}_b_${Date.now().toString(36).slice(-3)}`,
+    sourceStartMs: Math.round(sourceMs),
+  };
+
+  return [...clips.slice(0, clipIndex), left, right, ...clips.slice(clipIndex + 1)];
+}
+
+export function createDefaultCanvasStyle(config?: Partial<RecordingConfig>): CanvasStyle {
+  return {
+    aspectRatio: 'auto',
+    padding: config?.framePadding ?? 28,
+    borderRadius: 14,
+    backgroundGradient: config?.backgroundGradient ?? ['#0f172a', '#1e1b4b'],
+    showCursor: config?.showCursor ?? true,
+    cursorScale: 1.0,
+    showCursorTrail: config?.showCursorTrail ?? true,
+    showRipple: config?.showRipple ?? true,
+    showFocusRing: config?.showFocusRing ?? true,
+    watermarkText: '',
+  };
+}
+
+export function createInitialEditProject(params: {
+  sessionId: string;
+  durationMs: number;
+  events: InteractionEvent[];
+  config?: Partial<RecordingConfig>;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  isRawCapture?: boolean;
+}): EditProject {
+  const safeDuration = Math.max(200, Math.round(params.durationMs));
+  const cfg = params.config;
+  const holdMs = cfg?.holdMs ?? 1100;
+  const typingIdleMs = cfg?.typingIdleMs ?? 1800;
+  const springPreset: SpringPreset = cfg?.springPreset ?? 'smooth';
+
+  const clips: VideoClip[] = [
+    {
+      id: 'clip_0',
+      sourceStartMs: 0,
+      sourceEndMs: safeDuration,
+      speed: 1.0,
+    },
+  ];
+
+  // For legacy baked-in recordings (isRawCapture === false), avoid double-zooming by leaving zooms empty
+  const zooms: ZoomSegment[] = [];
+  const captions: CaptionItem[] = [];
+
+  if (params.isRawCapture !== false && cfg?.autoZoomEnabled !== false) {
+    const zoomEvents = params.events
+      .filter((e) => e.type === 'click' || e.type === 'input' || e.type === 'select' || e.type === 'ai_focus')
+      .sort((a, b) => a.timestampMs - b.timestampMs);
+
+    for (const ev of zoomEvents) {
+      const startMs = Math.max(0, Math.round(ev.timestampMs - 120));
+      const dur =
+        ev.durationMs ?? (ev.type === 'input' ? typingIdleMs : holdMs);
+      const endMs = Math.min(safeDuration, Math.round(ev.timestampMs + dur));
+      const scale =
+        ev.zoom ??
+        (ev.type === 'input'
+          ? cfg?.inputZoom ?? 2.0
+          : ev.type === 'select'
+            ? cfg?.selectZoom ?? 1.75
+            : cfg?.clickZoom ?? 1.8);
+      const normX = ev.normRect ? ev.normRect.x + ev.normRect.width / 2 : ev.normX;
+      const normY = ev.normRect ? ev.normRect.y + ev.normRect.height / 2 : ev.normY;
+
+      const prev = zooms[zooms.length - 1];
+      // Merge jittery nearby zooms (< 450ms gap and close in screen space)
+      if (
+        prev &&
+        startMs - prev.endMs < 450 &&
+        Math.hypot(prev.normX - normX, prev.normY - normY) < 0.22
+      ) {
+        prev.endMs = Math.max(prev.endMs, endMs);
+        prev.normX = (prev.normX + normX) / 2;
+        prev.normY = (prev.normY + normY) / 2;
+        prev.scale = Math.max(prev.scale, scale);
+      } else {
+        zooms.push({
+          id: `zoom_${zooms.length + 1}`,
+          startMs,
+          endMs: Math.max(startMs + 300, endMs),
+          normX,
+          normY,
+          scale,
+          springPreset,
+          sourceEventId: ev.id,
+        });
+      }
+    }
+  }
+
+  if (params.isRawCapture !== false) {
+    const captionEvents = params.events
+      .filter((e) => e.type === 'caption' && e.label?.trim())
+      .sort((a, b) => a.timestampMs - b.timestampMs);
+
+    for (const ev of captionEvents) {
+      const startMs = Math.max(0, Math.round(ev.timestampMs));
+      const endMs = Math.min(safeDuration, Math.round(startMs + (ev.durationMs ?? 2400)));
+      captions.push({
+        id: `cap_${captions.length + 1}`,
+        startMs,
+        endMs: Math.max(startMs + 400, endMs),
+        text: ev.label!.trim(),
+        position: 'bottom',
+      });
+    }
+  }
+
+  return {
+    version: '2.0',
+    sessionId: params.sessionId,
+    sourceDurationMs: safeDuration,
+    viewportWidth: params.viewportWidth,
+    viewportHeight: params.viewportHeight,
+    clips,
+    zooms,
+    captions,
+    annotations: [],
+    audioClips: [],
+    style: createDefaultCanvasStyle(cfg),
+  };
+}
+
+export class HistoryStack<T> {
+  private past: T[] = [];
+  private present: T;
+  private future: T[] = [];
+  private readonly maxDepth: number;
+
+  constructor(initial: T, maxDepth = 60) {
+    this.present = initial;
+    this.maxDepth = maxDepth;
+  }
+
+  get current(): T {
+    return this.present;
+  }
+
+  get canUndo(): boolean {
+    return this.past.length > 0;
+  }
+
+  get canRedo(): boolean {
+    return this.future.length > 0;
+  }
+
+  push(next: T): T {
+    this.past.push(this.present);
+    if (this.past.length > this.maxDepth) {
+      this.past.shift();
+    }
+    this.present = next;
+    this.future = [];
+    return this.present;
+  }
+
+  undo(): T {
+    if (!this.past.length) return this.present;
+    this.future.push(this.present);
+    this.present = this.past.pop()!;
+    return this.present;
+  }
+
+  redo(): T {
+    if (!this.future.length) return this.present;
+    this.past.push(this.present);
+    this.present = this.future.pop()!;
+    return this.present;
+  }
+}

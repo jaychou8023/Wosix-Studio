@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Ego Ops Console — 演示测试系统</title>
+    <style>
+      :root {
+        --bg: #0b1120;
+        --panel: #111827;
+        --border: rgba(148, 163, 184, 0.18);
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --accent: #6366f1;
+        --success: #10b981;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 16px 28px;
+        border-bottom: 1px solid var(--border);
+        background: rgba(17, 24, 39, 0.9);
+      }
+      .nav { display: flex; gap: 10px; }
+      .nav button {
+        background: transparent;
+        border: 1px solid var(--border);
+        color: var(--text);
+        padding: 7px 14px;
+        border-radius: 8px;
+        cursor: pointer;
+      }
+      .nav button.active { background: var(--accent); border-color: var(--accent); }
+      main { max-width: 1040px; margin: 28px auto; padding: 0 24px; display: grid; grid-template-columns: 1.2fr 1fr; gap: 22px; }
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 20px;
+      }
+      h2 { margin: 0 0 14px; font-size: 16px; }
+      .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+      label { font-size: 12.5px; color: var(--muted); }
+      input, select, textarea {
+        background: #090d16;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        color: var(--text);
+        padding: 9px 12px;
+        font-size: 13.5px;
+      }
+      input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+      .btn-primary {
+        background: var(--accent);
+        color: #fff;
+        border: none;
+        padding: 10px 18px;
+        border-radius: 8px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .highlight-box {
+        background: rgba(99, 102, 241, 0.08);
+        border: 1px dashed rgba(129, 140, 248, 0.4);
+        border-radius: 10px;
+        padding: 14px;
+        line-height: 1.6;
+        color: #cbd5e1;
+      }
+      .ticket-list { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+      .ticket {
+        background: #090d16;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 12px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+      .pill {
+        font-size: 11px;
+        padding: 3px 8px;
+        border-radius: 999px;
+        background: rgba(16, 185, 129, 0.18);
+        color: #6ee7b7;
+      }
+      #toast {
+        position: fixed;
+        right: 24px;
+        bottom: 24px;
+        background: var(--success);
+        color: #022c22;
+        font-weight: 600;
+        padding: 12px 18px;
+        border-radius: 10px;
+        display: none;
+        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.4);
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <strong style="font-size: 16px;">Ego Ops Console · 演示测试系统</strong>
+      <div class="nav">
+        <button id="nav-overview" class="active">概览看板</button>
+        <button id="nav-tickets">工单管理</button>
+        <button id="nav-releases">发布流水线</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="card">
+        <h2>新建系统变更工单</h2>
+        <div class="field">
+          <label for="ticket-title">工单标题</label>
+          <input id="ticket-title" type="text" placeholder="例如：升级核心检索集群至 v4.2" />
+        </div>
+        <div class="field">
+          <label for="ticket-priority">优先级</label>
+          <select id="ticket-priority">
+            <option value="low">P2 · 常规排期</option>
+            <option value="medium">P1 · 重点跟进</option>
+            <option value="high">P0 · 紧急高优</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="ticket-notes">变更说明</label>
+          <textarea id="ticket-notes" rows="3" placeholder="输入灰度策略与回滚方案..."></textarea>
+        </div>
+        <button id="btn-submit" class="btn-primary">提交变更工单</button>
+      </section>
+
+      <section class="card">
+        <h2>SLA 关键条款（可划选高亮）</h2>
+        <div id="sla-text" class="highlight-box">
+          所有 P0 级线上变更需在灰度发布前完成自动化回归验证，并保留至少 15 分钟的可观测性观察窗口，确保错误率低于 0.05%。
+        </div>
+
+        <h2 style="margin-top: 20px;">最近工单列表</h2>
+        <div class="field">
+          <input id="filter-input" type="text" placeholder="按关键词筛选工单..." />
+        </div>
+        <div id="ticket-list" class="ticket-list">
+          <div class="ticket">
+            <div>
+              <strong>优化搜索网关 P99 延迟</strong>
+              <div style="font-size: 12px; color: var(--muted);">P1 · 已验证</div>
+            </div>
+            <span class="pill">已完成</span>
+          </div>
+          <div class="ticket">
+            <div>
+              <strong>灰度切换东京边缘节点</strong>
+              <div style="font-size: 12px; color: var(--muted);">P2 · 排期中</div>
+            </div>
+            <span class="pill">待发布</span>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <div id="toast">工单已成功提交！</div>
+
+    <script>
+      document.querySelectorAll('.nav button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.nav button').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+        });
+      });
+
+      const listEl = document.getElementById('ticket-list');
+      const toastEl = document.getElementById('toast');
+
+      document.getElementById('btn-submit').addEventListener('click', () => {
+        const title = document.getElementById('ticket-title').value.trim() || '未命名变更工单';
+        const priority = document.getElementById('ticket-priority');
+        const priorityText = priority.options[priority.selectedIndex].text;
+
+        const item = document.createElement('div');
+        item.className = 'ticket';
+        item.innerHTML = `<div><strong>${title}</strong><div style="font-size:12px;color:#94a3b8">${priorityText}</div></div><span class="pill">已提交</span>`;
+        listEl.prepend(item);
+
+        toastEl.textContent = `已创建工单：${title}`;
+        toastEl.style.display = 'block';
+        setTimeout(() => { toastEl.style.display = 'none'; }, 3000);
+      });
+
+      document.getElementById('filter-input').addEventListener('input', (e) => {
+        const kw = e.target.value.trim().toLowerCase();
+        listEl.querySelectorAll('.ticket').forEach((el) => {
+          el.style.display = el.textContent.toLowerCase().includes(kw) ? 'flex' : 'none';
+        });
+      });
+    </script>
+  </body>
+</html>
