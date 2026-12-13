@@ -52,6 +52,7 @@ Recording polished web product demos usually suffers from three major pain point
 | **03 · Non-Destructive Multi-Track Studio (EDL)** | Records clean raw video + declarative `EditProject` JSON: split/trim/speed-ramp video clips, editable zoom blocks, AI captions, automatic privacy blur masks, canvas aspect ratios (`16:9 / 9:16 / 1:1 / 4:3`), and full Undo/Redo. |
 | **04 · IndexTTS2 Voice Cloning & Auto Narration** | Built-in **IndexTTS2** client supporting 5–15s mic recording or audio upload voice cloning, 1-click batch WAV synthesis from captions, waveform audio track, and `OfflineAudioContext` + WebCodecs AAC hardware-accelerated MP4 export. |
 | **05 · Cherry-Pick GIF & Hardware MP4 Export** | WebCodecs H.264 + `mp4-muxer` with dynamic Level selection (`2K / 1080p / 720p`) and Web Worker 256-color dithered GIF encoder supporting range trim and keyframe cherry-picking. |
+| **06 · Cinematic 3D Camera & Depth of Field** | Zero-dependency **WebGL2** pipeline featuring 3D perspective tilt (`Pitch / Yaw / Roll`), true-depth 12-tap Poisson Disk **Depth of Field (DoF)** blur, vignette, dynamic focus-follow, full-bleed & floating 3D card (padding-linked) modes, 3D homography interactive hit-testing, and natural-language AI Director commands. |
 
 ---
 

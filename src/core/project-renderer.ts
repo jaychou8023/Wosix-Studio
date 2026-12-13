@@ -1,6 +1,7 @@
 import {
   AnnotationItem,
   AspectRatioPreset,
+  Camera3DStyle,
   CaptionItem,
   EditProject,
   ZoomSegment,
@@ -15,11 +16,31 @@ import {
   computeContentRect,
   computeSourceCrop,
 } from './camera-engine';
+import {
+  Quad,
+  projectQuadUv,
+  unprojectQuadPoint,
+} from './perspective';
+import { renderCinematicPlane } from './webgl-3d-renderer';
 
 export type FrameSource = HTMLVideoElement | HTMLCanvasElement | ImageBitmap;
 
 const CURSOR_TRAIL_TTL_MS = 260;
 const RIPPLE_DURATION_MS = 500;
+
+let cachedPageCanvas: HTMLCanvasElement | null = null;
+
+function getPageCanvas(width: number, height: number): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  if (!cachedPageCanvas) {
+    cachedPageCanvas = document.createElement('canvas');
+  }
+  if (cachedPageCanvas.width !== width || cachedPageCanvas.height !== height) {
+    cachedPageCanvas.width = width;
+    cachedPageCanvas.height = height;
+  }
+  return cachedPageCanvas;
+}
 
 function smoothstep(t: number): number {
   const c = Math.min(1, Math.max(0, t));
@@ -328,114 +349,43 @@ function drawCaptionBar(
   ctx.restore();
 }
 
-export interface ProjectRenderMeta {
-  destX: number;
-  destY: number;
-  destW: number;
-  destH: number;
-  contentRect: { x: number; y: number; width: number; height: number };
-  crop: { sx: number; sy: number; sw: number; sh: number };
+interface OverlayDrawContext {
+  mapPoint: (nx: number, ny: number) => { x: number; y: number };
+  refWidth: number;
+  refHeight: number;
 }
 
-export function renderProjectFrame(
+function drawPageAnnotations(
   ctx: CanvasRenderingContext2D,
-  source: FrameSource,
-  srcWidth: number,
-  srcHeight: number,
   project: EditProject,
   sourceMs: number,
-  events: InteractionEvent[],
-  cursorTrack: CursorSample[]
-): ProjectRenderMeta | null {
-  const outWidth = ctx.canvas.width;
-  const outHeight = ctx.canvas.height;
-  if (srcWidth <= 0 || srcHeight <= 0 || outWidth <= 0 || outHeight <= 0) {
-    return null;
-  }
-
-  const style = project.style;
-  const contentRect = computeContentRect(
-    srcWidth,
-    srcHeight,
-    project.viewportWidth,
-    project.viewportHeight
-  );
-  const camera = evaluateCameraAtSourceTime(project.zooms, sourceMs);
-  const crop = computeSourceCrop(srcWidth, srcHeight, camera, contentRect);
-
-  const padding = Math.max(0, Math.min(style.padding, Math.floor(Math.min(outWidth, outHeight) * 0.14)));
-
-  ctx.save();
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-
-  const [c1, c2] = style.backgroundGradient;
-  const grad = ctx.createLinearGradient(0, 0, outWidth, outHeight);
-  grad.addColorStop(0, c1);
-  grad.addColorStop(1, c2);
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, outWidth, outHeight);
-
-  const maxW = Math.max(10, outWidth - padding * 2);
-  const maxH = Math.max(10, outHeight - padding * 2);
-  const contentAspect = contentRect.width / contentRect.height;
-  let destW = maxW;
-  let destH = maxH;
-  if (maxW / maxH > contentAspect) {
-    destH = maxH;
-    destW = maxH * contentAspect;
-  } else {
-    destW = maxW;
-    destH = maxW / contentAspect;
-  }
-  const destX = (outWidth - destW) / 2;
-  const destY = (outHeight - destH) / 2;
-  const cornerRadius = padding > 0 ? Math.max(0, style.borderRadius) : 0;
-
-  if (padding > 0) {
-    ctx.save();
-    ctx.shadowColor = 'rgba(2, 6, 23, 0.55)';
-    ctx.shadowBlur = Math.round(padding * 1.1);
-    ctx.shadowOffsetY = Math.round(padding * 0.35);
-    ctx.fillStyle = '#090d16';
-    drawRoundedRectPath(ctx, destX, destY, destW, destH, cornerRadius);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  // Draw cropped & zoomed video inside rounded viewport
-  ctx.save();
-  if (cornerRadius > 0) {
-    drawRoundedRectPath(ctx, destX, destY, destW, destH, cornerRadius);
-    ctx.clip();
-  }
-  ctx.drawImage(source, crop.sx, crop.sy, crop.sw, crop.sh, destX, destY, destW, destH);
-
-  const mapPoint = (nx: number, ny: number): { x: number; y: number } => {
-    const px = contentRect.x + nx * contentRect.width;
-    const py = contentRect.y + ny * contentRect.height;
-    const rx = (px - crop.sx) / crop.sw;
-    const ry = (py - crop.sy) / crop.sh;
-    return {
-      x: destX + rx * destW,
-      y: destY + ry * destH,
-    };
-  };
-
-  // 1. Annotations (blur masks first so boxes/arrows/cursor sit cleanly on top)
+  overlays: OverlayDrawContext
+): void {
   const activeAnns = project.annotations.filter(
     (a) => sourceMs >= a.startMs && sourceMs <= a.endMs
   );
   for (const ann of activeAnns.filter((a) => a.type === 'blur')) {
-    drawAnnotation(ctx, ann, mapPoint);
+    drawAnnotation(ctx, ann, overlays.mapPoint);
   }
   for (const ann of activeAnns.filter((a) => a.type !== 'blur')) {
-    drawAnnotation(ctx, ann, mapPoint);
+    drawAnnotation(ctx, ann, overlays.mapPoint);
   }
+}
 
-  // 2. Click Ripples
+function drawRipplesAndCursor(
+  ctx: CanvasRenderingContext2D,
+  project: EditProject,
+  sessionEvents: InteractionEvent[],
+  cursorTrack: CursorSample[],
+  sourceMs: number,
+  overlays: OverlayDrawContext
+): void {
+  const { style } = project;
+  const { mapPoint, refWidth, refHeight } = overlays;
+
+  // Click Ripples
   if (style.showRipple) {
-    for (const ev of events) {
+    for (const ev of sessionEvents) {
       if (ev.type !== 'click') continue;
       const age = sourceMs - ev.timestampMs;
       if (age < 0 || age > RIPPLE_DURATION_MS) continue;
@@ -443,7 +393,7 @@ export function renderProjectFrame(
       const eased = 1 - Math.pow(1 - progress, 3);
       const alpha = 1 - progress;
       const pt = mapPoint(ev.normX, ev.normY);
-      const r = 6 + eased * Math.max(22, Math.min(destW, destH) * 0.045);
+      const r = 6 + eased * Math.max(22, Math.min(refWidth, refHeight) * 0.045);
 
       ctx.save();
       ctx.beginPath();
@@ -455,7 +405,7 @@ export function renderProjectFrame(
     }
   }
 
-  // 3. Cursor Trail & Vector Cursor from cursorTrack (binary search O(log N))
+  // Cursor Trail & Vector Cursor from cursorTrack (binary search O(log N))
   if (cursorTrack.length > 0 && (style.showCursor || style.showCursorTrail)) {
     let lo = 0;
     let hi = cursorTrack.length - 1;
@@ -503,11 +453,299 @@ export function renderProjectFrame(
       if (style.showCursor) {
         const latest = cursorTrack[endIdx];
         const pt = mapPoint(latest.normX, latest.normY);
-        const baseScale = Math.max(0.85, Math.min(1.5, outHeight / 900)) * (style.cursorScale || 1);
+        const baseScale = Math.max(0.85, Math.min(1.5, refHeight / 900)) * (style.cursorScale || 1);
         drawVectorCursor(ctx, pt.x, pt.y, Boolean(latest.pressed), baseScale);
       }
     }
   }
+}
+
+function drawCaptionsAndWatermark(
+  ctx: CanvasRenderingContext2D,
+  project: EditProject,
+  sourceMs: number,
+  outWidth: number,
+  outHeight: number
+): void {
+  const { style } = project;
+
+  // Active Captions
+  const activeCaptions = project.captions.filter(
+    (c) => sourceMs >= c.startMs && sourceMs <= c.endMs && c.text.trim().length > 0
+  );
+  for (const cap of activeCaptions) {
+    drawCaptionBar(ctx, cap, outWidth, outHeight);
+  }
+
+  // Optional Brand Watermark
+  if (style.watermarkText && style.watermarkText.trim()) {
+    ctx.save();
+    const wmSize = Math.max(12, Math.round(outHeight * 0.018));
+    ctx.font = `600 ${wmSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+    ctx.fillStyle = 'rgba(248, 250, 252, 0.42)';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(style.watermarkText.trim(), outWidth - 18, outHeight - 12);
+    ctx.restore();
+  }
+}
+
+export interface ProjectRenderMeta {
+  destX: number;
+  destY: number;
+  destW: number;
+  destH: number;
+  contentRect: { x: number; y: number; width: number; height: number };
+  crop: { sx: number; sy: number; sw: number; sh: number };
+  is3d?: boolean;
+  quad?: Quad;
+  uvRect?: { u0: number; v0: number; u1: number; v1: number };
+}
+
+export function unprojectCanvasToNorm(
+  meta: ProjectRenderMeta,
+  x: number,
+  y: number
+): { nx: number; ny: number } | null {
+  if (!meta.is3d || !meta.quad || !meta.uvRect) return null;
+  const uv = unprojectQuadPoint(meta.quad, x, y);
+  if (!uv) return null;
+  const nx = meta.uvRect.u0 + uv.u * (meta.uvRect.u1 - meta.uvRect.u0);
+  const ny = meta.uvRect.v0 + uv.v * (meta.uvRect.v1 - meta.uvRect.v0);
+  return {
+    nx: Math.min(1, Math.max(0, nx)),
+    ny: Math.min(1, Math.max(0, ny)),
+  };
+}
+
+export function projectNormToCanvas(
+  meta: ProjectRenderMeta,
+  nx: number,
+  ny: number
+): { x: number; y: number } | null {
+  if (!meta.is3d || !meta.quad || !meta.uvRect) return null;
+  const du = meta.uvRect.u1 - meta.uvRect.u0;
+  const dv = meta.uvRect.v1 - meta.uvRect.v0;
+  if (Math.abs(du) < 1e-9 || Math.abs(dv) < 1e-9) return null;
+  const clampedNx = Math.min(1, Math.max(0, nx));
+  const clampedNy = Math.min(1, Math.max(0, ny));
+  const u = (clampedNx - meta.uvRect.u0) / du;
+  const v = (clampedNy - meta.uvRect.v0) / dv;
+  return projectQuadUv(meta.quad, u, v);
+}
+
+function renderCinematicFrame(
+  ctx: CanvasRenderingContext2D,
+  source: FrameSource,
+  project: EditProject,
+  sourceMs: number,
+  events: InteractionEvent[],
+  cursorTrack: CursorSample[],
+  contentRect: { x: number; y: number; width: number; height: number },
+  camera: CameraState,
+  camera3d: Camera3DStyle
+): ProjectRenderMeta | null {
+  const outWidth = ctx.canvas.width;
+  const outHeight = ctx.canvas.height;
+  if (contentRect.width <= 0 || contentRect.height <= 0) return null;
+
+  const planeW = Math.min(2560, Math.max(2, Math.round(contentRect.width)));
+  const planeH = Math.max(2, Math.round((planeW * contentRect.height) / contentRect.width));
+  const pageCanvas = getPageCanvas(planeW, planeH);
+  if (!pageCanvas) return null;
+
+  const pageCtx = pageCanvas.getContext('2d');
+  if (!pageCtx) return null;
+
+  pageCtx.clearRect(0, 0, planeW, planeH);
+  pageCtx.imageSmoothingEnabled = true;
+  pageCtx.imageSmoothingQuality = 'high';
+  pageCtx.drawImage(
+    source,
+    contentRect.x,
+    contentRect.y,
+    contentRect.width,
+    contentRect.height,
+    0,
+    0,
+    planeW,
+    planeH
+  );
+
+  drawPageAnnotations(pageCtx, project, sourceMs, {
+    mapPoint: (nx, ny) => ({ x: nx * planeW, y: ny * planeH }),
+    refWidth: planeW,
+    refHeight: planeH,
+  });
+
+  const result = renderCinematicPlane(ctx, pageCanvas, camera, camera3d, project.style.padding);
+  if (!result) return null;
+
+  const { quad, uvRect } = result;
+  const xs = quad.map((p) => p.x);
+  const ys = quad.map((p) => p.y);
+  const minX = Math.min(...xs);
+  const maxX = Math.max(...xs);
+  const minY = Math.min(...ys);
+  const maxY = Math.max(...ys);
+
+  const crop = {
+    sx: contentRect.x + uvRect.u0 * contentRect.width,
+    sy: contentRect.y + uvRect.v0 * contentRect.height,
+    sw: Math.max(1, (uvRect.u1 - uvRect.u0) * contentRect.width),
+    sh: Math.max(1, (uvRect.v1 - uvRect.v0) * contentRect.height),
+  };
+
+  const meta: ProjectRenderMeta = {
+    destX: minX,
+    destY: minY,
+    destW: maxX - minX,
+    destH: maxY - minY,
+    contentRect,
+    crop,
+    is3d: true,
+    quad,
+    uvRect,
+  };
+
+  // 光标与点击波纹在屏幕空间清晰绘制，并裁剪在 3D 四边形内
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(quad[0].x, quad[0].y);
+  ctx.lineTo(quad[1].x, quad[1].y);
+  ctx.lineTo(quad[2].x, quad[2].y);
+  ctx.lineTo(quad[3].x, quad[3].y);
+  ctx.closePath();
+  ctx.clip();
+
+  drawRipplesAndCursor(ctx, project, events, cursorTrack, sourceMs, {
+    mapPoint: (nx, ny) => projectNormToCanvas(meta, nx, ny) ?? { x: -9999, y: -9999 },
+    refWidth: outWidth,
+    refHeight: outHeight,
+  });
+  ctx.restore();
+
+  return meta;
+}
+
+export function renderProjectFrame(
+  ctx: CanvasRenderingContext2D,
+  source: FrameSource,
+  srcWidth: number,
+  srcHeight: number,
+  project: EditProject,
+  sourceMs: number,
+  events: InteractionEvent[],
+  cursorTrack: CursorSample[]
+): ProjectRenderMeta | null {
+  const outWidth = ctx.canvas.width;
+  const outHeight = ctx.canvas.height;
+  if (srcWidth <= 0 || srcHeight <= 0 || outWidth <= 0 || outHeight <= 0) {
+    return null;
+  }
+
+  const style = project.style;
+  // Raw recordings from offscreen.ts already strip tabCapture letterbox/pillarbox bars during capture.
+  // Re-running computeContentRect against project.viewportWidth/Height would double-crop real page edges.
+  const contentRect = { x: 0, y: 0, width: srcWidth, height: srcHeight };
+  const camera = evaluateCameraAtSourceTime(project.zooms, sourceMs);
+  const crop = computeSourceCrop(srcWidth, srcHeight, camera, contentRect);
+
+  const padding = Math.max(0, Math.min(style.padding, Math.floor(Math.min(outWidth, outHeight) * 0.14)));
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  const [c1, c2] = style.backgroundGradient;
+  const grad = ctx.createLinearGradient(0, 0, outWidth, outHeight);
+  grad.addColorStop(0, c1);
+  grad.addColorStop(1, c2);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, outWidth, outHeight);
+
+  const camera3d = style.camera3d;
+  if (camera3d?.enabled) {
+    const meta3d = renderCinematicFrame(
+      ctx,
+      source,
+      project,
+      sourceMs,
+      events,
+      cursorTrack,
+      contentRect,
+      camera,
+      camera3d
+    );
+    if (meta3d) {
+      drawCaptionsAndWatermark(ctx, project, sourceMs, outWidth, outHeight);
+      ctx.restore();
+      return meta3d;
+    }
+    // 返回 null 时静默继续走原 2D 路径
+  }
+
+  const maxW = Math.max(10, outWidth - padding * 2);
+  const maxH = Math.max(10, outHeight - padding * 2);
+  const contentAspect = contentRect.width / contentRect.height;
+  let destW = maxW;
+  let destH = maxH;
+  if (maxW / maxH > contentAspect) {
+    destH = maxH;
+    destW = maxH * contentAspect;
+  } else {
+    destW = maxW;
+    destH = maxW / contentAspect;
+  }
+  const destX = (outWidth - destW) / 2;
+  const destY = (outHeight - destH) / 2;
+  const cornerRadius = padding > 0 ? Math.max(0, style.borderRadius) : 0;
+
+  if (padding > 0) {
+    ctx.save();
+    ctx.shadowColor = 'rgba(2, 6, 23, 0.55)';
+    ctx.shadowBlur = Math.round(padding * 1.1);
+    ctx.shadowOffsetY = Math.round(padding * 0.35);
+    ctx.fillStyle = '#090d16';
+    drawRoundedRectPath(ctx, destX, destY, destW, destH, cornerRadius);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Draw cropped & zoomed video inside rounded viewport
+  ctx.save();
+  if (cornerRadius > 0) {
+    drawRoundedRectPath(ctx, destX, destY, destW, destH, cornerRadius);
+    ctx.clip();
+  }
+  ctx.drawImage(source, crop.sx, crop.sy, crop.sw, crop.sh, destX, destY, destW, destH);
+
+  const mapPoint = (nx: number, ny: number): { x: number; y: number } => {
+    const px = contentRect.x + nx * contentRect.width;
+    const py = contentRect.y + ny * contentRect.height;
+    const rx = (px - crop.sx) / crop.sw;
+    const ry = (py - crop.sy) / crop.sh;
+    return {
+      x: destX + rx * destW,
+      y: destY + ry * destH,
+    };
+  };
+
+  const overlays: OverlayDrawContext = {
+    mapPoint,
+    refWidth: destW,
+    refHeight: destH,
+  };
+
+  // 1. Annotations (blur masks first so boxes/arrows/cursor sit cleanly on top)
+  drawPageAnnotations(ctx, project, sourceMs, overlays);
+
+  // 2 & 3. Click Ripples, Cursor Trail & Vector Cursor
+  drawRipplesAndCursor(ctx, project, events, cursorTrack, sourceMs, {
+    mapPoint,
+    refWidth: destW,
+    refHeight: outHeight,
+  });
 
   ctx.restore();
 
@@ -520,25 +758,8 @@ export function renderProjectFrame(
     ctx.restore();
   }
 
-  // 4. Active Captions
-  const activeCaptions = project.captions.filter(
-    (c) => sourceMs >= c.startMs && sourceMs <= c.endMs && c.text.trim().length > 0
-  );
-  for (const cap of activeCaptions) {
-    drawCaptionBar(ctx, cap, outWidth, outHeight);
-  }
-
-  // 5. Optional Brand Watermark
-  if (style.watermarkText && style.watermarkText.trim()) {
-    ctx.save();
-    const wmSize = Math.max(12, Math.round(outHeight * 0.018));
-    ctx.font = `600 ${wmSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
-    ctx.fillStyle = 'rgba(248, 250, 252, 0.42)';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText(style.watermarkText.trim(), outWidth - 18, outHeight - 12);
-    ctx.restore();
-  }
+  // 4 & 5. Active Captions & Optional Brand Watermark
+  drawCaptionsAndWatermark(ctx, project, sourceMs, outWidth, outHeight);
 
   ctx.restore();
 

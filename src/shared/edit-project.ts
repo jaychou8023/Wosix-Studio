@@ -7,6 +7,99 @@ import type {
 
 export type AspectRatioPreset = 'auto' | '16:9' | '4:3' | '1:1' | '9:16';
 
+export type Camera3DPreset = 'off' | 'tilt-left' | 'tilt-right' | 'cinematic-follow';
+
+export interface Camera3DStyle {
+  enabled: boolean;
+  preset: Camera3DPreset;
+  rotateX: number;        // 俯仰角，单位度，-20 ~ 20
+  rotateY: number;        // 偏航角，单位度，-25 ~ 25
+  rotateZ: number;        // 滚转角，单位度，-12 ~ 12
+  perspective: number;    // 垂直 FOV，单位度，30 ~ 65（越小透视越强）
+  dofStrength: number;    // 景深虚化强度 0 ~ 1
+  vignette: number;       // 暗角强度 0 ~ 1
+  dynamicFollow: boolean; // 是否随缩放镜头焦点动态微调角度（视差）
+  fullBleed: boolean;     // true=倾斜画面铺满画布；false=3D 悬浮卡片
+}
+
+export const CAMERA_3D_PRESET_VALUES: Record<
+  Exclude<Camera3DPreset, 'off'>,
+  Pick<
+    Camera3DStyle,
+    | 'rotateX'
+    | 'rotateY'
+    | 'rotateZ'
+    | 'perspective'
+    | 'dofStrength'
+    | 'vignette'
+    | 'dynamicFollow'
+    | 'fullBleed'
+  >
+> = {
+  'tilt-left': {
+    rotateX: 7,
+    rotateY: -17,
+    rotateZ: -3,
+    perspective: 42,
+    dofStrength: 0.45,
+    vignette: 0.35,
+    dynamicFollow: true,
+    fullBleed: true,
+  },
+  'tilt-right': {
+    rotateX: 7,
+    rotateY: 17,
+    rotateZ: 3,
+    perspective: 42,
+    dofStrength: 0.45,
+    vignette: 0.35,
+    dynamicFollow: true,
+    fullBleed: true,
+  },
+  'cinematic-follow': {
+    rotateX: 9,
+    rotateY: -12,
+    rotateZ: -2,
+    perspective: 38,
+    dofStrength: 0.55,
+    vignette: 0.45,
+    dynamicFollow: true,
+    fullBleed: true,
+  },
+};
+
+export function createDefaultCamera3DStyle(): Camera3DStyle {
+  return {
+    enabled: false,
+    preset: 'off',
+    rotateX: 7,
+    rotateY: -17,
+    rotateZ: -3,
+    perspective: 42,
+    dofStrength: 0.45,
+    vignette: 0.35,
+    dynamicFollow: true,
+    fullBleed: true,
+  };
+}
+
+/** 应用预设；preset='off' 时关闭但保留当前参数。 */
+export function applyCamera3DPreset(
+  preset: Camera3DPreset,
+  current?: Camera3DStyle
+): Camera3DStyle {
+  const base = current ? { ...current } : createDefaultCamera3DStyle();
+  if (preset === 'off') {
+    return { ...base, enabled: false, preset: 'off' };
+  }
+  return {
+    ...base,
+    ...CAMERA_3D_PRESET_VALUES[preset],
+    enabled: true,
+    preset,
+  };
+}
+
 export interface VideoClip {
   id: string;
   sourceStartMs: number;
@@ -87,6 +180,7 @@ export interface CanvasStyle {
   showRipple: boolean;
   showFocusRing: boolean;
   watermarkText?: string;
+  camera3d?: Camera3DStyle;
 }
 
 export interface EditProject {
