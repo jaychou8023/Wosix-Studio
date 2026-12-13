@@ -1,11 +1,14 @@
 import {
   AnnotationItem,
   AspectRatioPreset,
+  Camera3DPreset,
   CaptionItem,
   CanvasStyle,
   EditProject,
   VideoClip,
   ZoomSegment,
+  applyCamera3DPreset,
+  createDefaultCamera3DStyle,
 } from '../shared/edit-project';
 import { InteractionEvent, NormRect, SpringPreset } from '../shared/types';
 
@@ -397,6 +400,38 @@ export function parseNaturalLanguageCommand(
   if (wmMatch) {
     next = { ...next, style: { ...next.style, watermarkText: wmMatch[1] } };
     summaries.push(`设置水印「${wmMatch[1]}」`);
+  }
+
+  // 8. 3D 电影镜头：开启 / 关闭 / 左斜拍 / 右斜拍 / 电影跟拍
+  if (/3d|3D|电影镜头|透视|倾斜|运镜|景深/.test(text)) {
+    const current = next.style.camera3d ?? createDefaultCamera3DStyle();
+    const off = /关闭|关掉|取消|不要|去掉/.test(text);
+    if (off) {
+      next = {
+        ...next,
+        style: {
+          ...next.style,
+          camera3d: { ...current, enabled: false, preset: 'off' },
+        },
+      };
+      summaries.push('关闭 3D 电影镜头');
+    } else {
+      const preset: Camera3DPreset = /左/.test(text)
+        ? 'tilt-left'
+        : /右/.test(text)
+          ? 'tilt-right'
+          : 'cinematic-follow';
+      next = {
+        ...next,
+        style: {
+          ...next.style,
+          camera3d: applyCamera3DPreset(preset, current),
+        },
+      };
+      summaries.push(
+        `开启 3D 电影镜头（${preset === 'tilt-left' ? '左侧斜拍' : preset === 'tilt-right' ? '右侧斜拍' : '电影跟拍'}）`
+      );
+    }
   }
 
   if (summaries.length === 0) return null;

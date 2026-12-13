@@ -13,8 +13,10 @@ import {
 } from 'lucide-react';
 import {
   ProjectRenderMeta,
+  projectNormToCanvas,
   renderProjectFrame,
   resolveCanvasDimensions,
+  unprojectCanvasToNorm,
 } from '../../core/project-renderer';
 import { AnnotationItem, EditProject, TimelineMapper, ZoomSegment } from '../../shared/edit-project';
 import { NormRect, RecordingSessionRecord } from '../../shared/types';
@@ -131,10 +133,11 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
       session.events,
       session.cursorTrack ?? []
     );
-    if (!renderMetaRef.current && meta) {
+    const prevMeta = renderMetaRef.current;
+    renderMetaRef.current = meta;
+    if ((!prevMeta && meta) || Boolean(prevMeta?.is3d) !== Boolean(meta?.is3d)) {
       setMetaTick((t) => t + 1);
     }
-    renderMetaRef.current = meta;
 
     if (dragStart && dragCurr && (toolMode === 'blur' || toolMode === 'box' || toolMode === 'arrow')) {
       const x = Math.min(dragStart.x, dragCurr.x);
@@ -195,7 +198,11 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
 
   const canvasToNorm = (cx: number, cy: number): { nx: number; ny: number } | null => {
     const meta = renderMetaRef.current;
-    if (!meta || meta.destW <= 0 || meta.destH <= 0) return null;
+    if (!meta) return null;
+    if (meta.is3d && meta.quad && meta.uvRect) {
+      return unprojectCanvasToNorm(meta, cx, cy);
+    }
+    if (meta.destW <= 0 || meta.destH <= 0) return null;
     const rx = (cx - meta.destX) / meta.destW;
     const ry = (cy - meta.destY) / meta.destH;
     const srcX = meta.crop.sx + rx * meta.crop.sw;
@@ -212,6 +219,14 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
     const canvas = canvasRef.current;
     const meta = renderMetaRef.current;
     if (!canvas || !meta || canvas.width <= 0 || canvas.height <= 0) return null;
+    if (meta.is3d && meta.quad && meta.uvRect) {
+      const pt = projectNormToCanvas(meta, nx, ny);
+      if (!pt) return null;
+      return {
+        leftPct: (pt.x / canvas.width) * 100,
+        topPct: (pt.y / canvas.height) * 100,
+      };
+    }
     const px = meta.contentRect.x + nx * meta.contentRect.width;
     const py = meta.contentRect.y + ny * meta.contentRect.height;
     const rx = (px - meta.crop.sx) / meta.crop.sw;
@@ -328,17 +343,69 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
   const annBoxOverlay = (() => {
     void metaTick;
     if (!selectedAnnotation) return null;
-    const tl = normToCanvasPct(selectedAnnotation.normRect.x, selectedAnnotation.normRect.y);
-    const br = normToCanvasPct(
-      selectedAnnotation.normRect.x + selectedAnnotation.normRect.width,
-      selectedAnnotation.normRect.y + selectedAnnotation.normRect.height
-    );
+    const meta = renderMetaRef.current;
+    const { x, y, width: nw, height: nh } = selectedAnnotation.normRect;
+    if (meta?.is3d && meta.quad && meta.uvRect) {
+      const tl = normToCanvasPct(x, y);
+      const tr = normToCanvasPct(x + nw, y);
+      const br = normToCanvasPct(x + nw, y + nh);
+      const bl = normToCanvasPct(x, y + nh);
+      if (!tl || !tr || !br || !bl) return null;
+      const corners = [tl, tr, br, bl];
+      const minLeft = Math.min(...corners.map((p) => p.leftPct));
+      const maxLeft = Math.max(...corners.map((p) => p.leftPct));
+      const minTop = Math.min(...corners.map((p) => p.topPct));
+      const maxTop = Math.max(...corners.map((p) => p.topPct));
+      const boxW = Math.max(2, maxLeft - minLeft);
+      const boxH = Math.max(2, maxTop - minTop);
+      const quadPointsPct = corners.map((p) => ({
+        leftPct: ((p.leftPct - minLeft) / boxW) * 100,
+        topPct: ((p.topPct - minTop) / boxH) * 100,
+      }));
+      const handleNormCoords: Record<Exclude<ResizeHandle, 'move'>, [number, number]> = {
+        nw: [x, y],
+        n: [x + nw / 2, y],
+        ne: [x + nw, y],
+        w: [x, y + nh / 2],
+        e: [x + nw, y + nh / 2],
+        sw: [x, y + nh],
+        s: [x + nw / 2, y + nh],
+        se: [x + nw, y + nh],
+      };
+      const handlePositions: Partial<Record<Exclude<ResizeHandle, 'move'>, { leftPct: number; topPct: number }>> = {};
+      for (const [k, [hx, hy]] of Object.entries(handleNormCoords) as Array<[
+        Exclude<ResizeHandle, 'move'>,
+        [number, number]
+      ]>) {
+        const hp = normToCanvasPct(hx, hy);
+        if (hp) {
+          handlePositions[k] = {
+            leftPct: ((hp.leftPct - minLeft) / boxW) * 100,
+            topPct: ((hp.topPct - minTop) / boxH) * 100,
+          };
+        }
+      }
+      return {
+        is3d: true,
+        left: minLeft,
+        top: minTop,
+        width: boxW,
+        height: boxH,
+        quadPointsPct,
+        handlePositions,
+      };
+    }
+    const tl = normToCanvasPct(x, y);
+    const br = normToCanvasPct(x + nw, y + nh);
     if (!tl || !br) return null;
     return {
+      is3d: false,
       left: tl.leftPct,
       top: tl.topPct,
       width: Math.max(2, br.leftPct - tl.leftPct),
       height: Math.max(2, br.topPct - tl.topPct),
+      quadPointsPct: null,
+      handlePositions: null,
     };
   })();
 
@@ -412,28 +479,63 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
               top: `${annBoxOverlay.top}%`,
               width: `${annBoxOverlay.width}%`,
               height: `${annBoxOverlay.height}%`,
-              border: '1.5px solid #00d2ff',
-              borderRadius: 6,
+              border: annBoxOverlay.is3d ? 'none' : '1.5px solid #00d2ff',
+              borderRadius: annBoxOverlay.is3d ? 0 : 6,
               cursor: 'move',
               zIndex: 24,
             }}
           >
-            {resizeHandles.map((h) => (
-              <span
-                key={h.key}
-                onPointerDown={(e) => startAnnManipulation(e, selectedAnnotation, h.key)}
+            {annBoxOverlay.is3d && annBoxOverlay.quadPointsPct && (
+              <svg
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
                 style={{
                   position: 'absolute',
-                  width: 10,
-                  height: 10,
-                  borderRadius: 2,
-                  background: '#ffffff',
-                  border: '1.5px solid #0284c7',
-                  cursor: h.cursor,
-                  ...h.style,
+                  inset: 0,
+                  overflow: 'visible',
+                  pointerEvents: 'none',
                 }}
-              />
-            ))}
+              >
+                <polygon
+                  points={annBoxOverlay.quadPointsPct
+                    .map((p) => `${p.leftPct},${p.topPct}`)
+                    .join(' ')}
+                  fill="none"
+                  stroke="#00d2ff"
+                  strokeWidth={1.5}
+                  vectorEffect="non-scaling-stroke"
+                />
+              </svg>
+            )}
+            {resizeHandles.map((h) => {
+              const pos3d =
+                annBoxOverlay.is3d && annBoxOverlay.handlePositions && h.key !== 'move'
+                  ? annBoxOverlay.handlePositions[h.key]
+                  : null;
+              const handleStyle: React.CSSProperties = pos3d
+                ? {
+                    left: `${pos3d.leftPct}%`,
+                    top: `${pos3d.topPct}%`,
+                    transform: 'translate(-50%, -50%)',
+                  }
+                : h.style;
+              return (
+                <span
+                  key={h.key}
+                  onPointerDown={(e) => startAnnManipulation(e, selectedAnnotation, h.key)}
+                  style={{
+                    position: 'absolute',
+                    width: 10,
+                    height: 10,
+                    borderRadius: 2,
+                    background: '#ffffff',
+                    border: '1.5px solid #0284c7',
+                    cursor: h.cursor,
+                    ...handleStyle,
+                  }}
+                />
+              );
+            })}
 
             {/* Floating Micro Toolbar Above Box */}
             <div

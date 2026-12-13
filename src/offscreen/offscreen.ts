@@ -141,7 +141,8 @@ async function startRecording(payload: {
 
   const srcW = videoEl.videoWidth || 1920;
   const srcH = videoEl.videoHeight || 1080;
-  const dims = resolveDimensions(currentConfig.resolution, srcW, srcH);
+  const initialContent = computeContentRect(srcW, srcH, latestViewportWidth, latestViewportHeight);
+  const dims = resolveDimensions(currentConfig.resolution, initialContent.width, initialContent.height);
 
   canvasEl.width = dims.width;
   canvasEl.height = dims.height;
