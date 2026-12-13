@@ -166,7 +166,6 @@ npm run build       # 构建生产级 Chrome MV3 插件到 dist/
 - **3D 电影镜头与浅景深虚化（WebGL2）**：新增零依赖 WebGL2 3D 渲染管线，支持 3D 透视倾斜（`Pitch / Yaw / Roll` + FOV）、12-tap Poisson Disk 真实深度景深虚化（DoF）、暗角、动态焦点跟拍、铺满画布 / 3D 悬浮卡片（联动内边距 Padding 自由调节留白）双模式，预览与 MP4/WebM/GIF 导出 1:1 一致。
 - **3D 交互反投影与 AI 导演联动**：新增单应矩阵正/反投影，开启 3D 透视后依然支持在舞台画布上精准点选与拖拽标注；支持通过 AI 自然语言指令一键开启/切换 3D 镜头预设。
 - **录制边缘二次裁切修复**：修复 `offscreen` 录制画布按真实内容比例计算分辨率，并移除 Studio 渲染阶段对已去黑边源视频的重复裁切，彻底还原完整网页边缘。
-- **品牌标识与开源入口**：Studio 顶栏与 Popup 顶栏升级版本标识至 `v2.1.0`，新增 GitHub（`jaychou8023`）与求 Star 快捷徽章。
 
 ### v2.0.1（2026-12-10）
 - **安全与权限加固（P0）**：`content-bridge` 增加命令白名单与同源 `replyOrigin` 校验；`background` 锁定 `armedOrigin` 与标签页 ID 双重验证，高权限页面 API（`getTimeline / exportVideo / exportGif`）默认关闭，需在弹窗显式开启。

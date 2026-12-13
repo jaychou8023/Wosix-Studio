@@ -77,7 +77,6 @@ npm run build
 - **Cinematic 3D Camera & Depth of Field (WebGL2)**: Added zero-dependency WebGL2 3D renderer with `Pitch / Yaw / Roll` + FOV perspective projection, 12-tap Poisson Disk true-depth DoF blur, vignette, dynamic focus-follow, and full-bleed / floating 3D card (padding-linked margin) modes with 1:1 WYSIWYG preview & MP4/WebM/GIF export.
 - **3D Homography Hit-Testing & AI Director**: Added Paul Heckbert quad homography projection/unprojection so interactive canvas annotations remain pixel-accurate in 3D mode, plus natural-language AI commands to toggle/switch 3D presets.
 - **Double-Crop Fix**: Fixed `offscreen` recording canvas aspect ratio and removed redundant `computeContentRect` cropping in Studio renderer so full page edges are preserved.
-- **Header Branding**: Updated version to `v2.1.0` and added GitHub (`jaychou8023`) + Star quick badges in both Studio and Popup headers.
 
 ### v2.0.1 (2026-12-10)
 - **Security Hardening (P0)**: Command allowlist & same-origin `replyOrigin` in `content-bridge`; dual `armedOrigin` + tab ID verification in `background`; high-privilege page APIs (`getTimeline / exportVideo / exportGif`) disabled by default and gated behind explicit popup opt-in.
