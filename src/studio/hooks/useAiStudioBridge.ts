@@ -8,8 +8,14 @@ import {
   ProjectPatch,
 } from '../../core/ai-editor-ops';
 import { loadTtsConfig, saveAudioBlob, saveTtsConfig } from '../../core/storage';
-import { listVoices, synthesizeSpeech } from '../../core/tts-client';
-import { AudioClip, EditProject, TimelineMapper, TtsConfig } from '../../shared/edit-project';
+import { createSpeechClipData, listVoices, switchTtsProvider } from '../../core/tts-client';
+import {
+  AudioClip,
+  EditProject,
+  TimelineMapper,
+  TtsConfig,
+  TtsProvider,
+} from '../../shared/edit-project';
 import { NormRect, RecordingSessionRecord } from '../../shared/types';
 
 export function useAiStudioBridge(params: {
@@ -82,12 +88,17 @@ export function useAiStudioBridge(params: {
         return await listVoices(cfg);
       },
       generateVoiceover: async (opts?: {
+        provider?: TtsProvider;
         voice?: string;
+        speed?: number;
         fromCaptions?: boolean;
         items?: Array<{ startMs: number; text: string }>;
       }) => {
         if (!project) return { ok: false, error: 'No active project' };
-        const cfg = await loadTtsConfig();
+        let cfg = await loadTtsConfig();
+        if (opts?.provider) {
+          cfg = switchTtsProvider(cfg, opts.provider);
+        }
         const voice = opts?.voice || cfg.defaultVoice || 'voice_01';
         const mapper = new TimelineMapper(project.clips);
 
@@ -108,10 +119,17 @@ export function useAiStudioBridge(params: {
         let prevEndMs = 0;
         for (let i = 0; i < queue.length; i++) {
           const item = queue[i];
-          const res = await synthesizeSpeech(cfg, { input: item.text, voice });
+          const res = await createSpeechClipData(cfg, {
+            input: item.text,
+            voice,
+            speed: opts?.speed ?? cfg.speed,
+          });
           const id = `aud_ai_${Date.now().toString(36)}_${i}`;
-          const blobKey = `audio_${project.sessionId}_${id}`;
-          await saveAudioBlob(blobKey, res.blob);
+          let blobKey = '';
+          if (res.mode === 'audio') {
+            blobKey = `audio_${project.sessionId}_${id}`;
+            await saveAudioBlob(blobKey, res.blob);
+          }
           const startMs = Math.max(prevEndMs + 120, Math.round(item.startMs));
           prevEndMs = startMs + res.durationMs;
           generated.push({
@@ -119,12 +137,14 @@ export function useAiStudioBridge(params: {
             startMs,
             durationMs: res.durationMs,
             text: item.text,
-            voice,
+            voice: res.voice,
             audioBlobKey: blobKey,
             volume: 1.0,
             peaks: res.peaks,
             linkedCaptionId: item.captionId,
             aiGenerated: true,
+            provider: res.provider,
+            browserPreview: res.mode === 'browser-preview' ? true : undefined,
           });
         }
 

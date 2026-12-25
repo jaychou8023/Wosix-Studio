@@ -2,11 +2,11 @@
 
 ![Wosix Studio 2.0 Hero Banner](./assets/wosix-promo-hero.png)
 
-# Wosix Studio 2.0
+# Wosix Studio 2.2
 
 [简体中文](./README.md) | **English** | [日本語](./README.ja.md) | [한국어](./README.ko.md)
 
-**AI-Native Web Demo Recorder & Non-Destructive Multi-Track Video Studio (Recommended for Ego Browser, Compatible with Chrome)**
+**AI-Native Web Demo Recorder, Brand Packaging & Non-Destructive Multi-Track Video Studio (Recommended for Ego Browser, Compatible with Chrome)**
 
 [![Ego Browser](https://img.shields.io/badge/Recommended-Ego%20Browser-7C5CFF?style=flat-square)](https://github.com)
 [![Manifest V3](https://img.shields.io/badge/Compatible-Chrome%20MV3-4285F4?style=flat-square&logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/mv3/)
@@ -47,12 +47,12 @@ Recording polished web product demos usually suffers from three major pain point
 
 | Module | Highlights |
 | --- | --- |
-| **01 · Cinematic Spring Zoom & Cursor Trail** | Critically damped spring curves (`Slow / Smooth / Snappy`), auto-focus on click/input/selection, HD vector cursor & fading trail, click ripples, and automatic black-bar stripping for pixel-accurate alignment. |
-| **02 · AI-Native Protocol & 1-Click Agent Skill** | Exposes `window.__EGO_RECORDER__` in the page MAIN world with human-paced Bézier cursor glides and character-by-character typing. Built-in **Copy Agent Skill** button in the popup for instant installation into Antigravity, Claude Code, Cursor, or Codex. |
-| **03 · Non-Destructive Multi-Track Studio (EDL)** | Records clean raw video + declarative `EditProject` JSON: split/trim/speed-ramp video clips, editable zoom blocks, AI captions, automatic privacy blur masks, canvas aspect ratios (`16:9 / 9:16 / 1:1 / 4:3`), and full Undo/Redo. |
-| **04 · IndexTTS2 Voice Cloning & Auto Narration** | Built-in **IndexTTS2** client supporting 5–15s mic recording or audio upload voice cloning, 1-click batch WAV synthesis from captions, waveform audio track, and `OfflineAudioContext` + WebCodecs AAC hardware-accelerated MP4 export. |
-| **05 · Cherry-Pick GIF & Hardware MP4 Export** | WebCodecs H.264 + `mp4-muxer` with dynamic Level selection (`2K / 1080p / 720p`) and Web Worker 256-color dithered GIF encoder supporting range trim and keyframe cherry-picking. |
-| **06 · Cinematic 3D Camera & Depth of Field** | Zero-dependency **WebGL2** pipeline featuring 3D perspective tilt (`Pitch / Yaw / Roll`), true-depth 12-tap Poisson Disk **Depth of Field (DoF)** blur, vignette, dynamic focus-follow, full-bleed & floating 3D card (padding-linked) modes, 3D homography interactive hit-testing, and natural-language AI Director commands. |
+| **01 · Cinematic 3D Camera, Spring Zoom & Cursor Trail** | Critically damped spring curves (`Slow / Smooth / Snappy`) + zero-dependency **WebGL2 3D pipeline** (`Pitch / Yaw / Roll` perspective, 12-tap Poisson Disk true-depth **DoF**, focus-follow, floating 3D card, and homography hit-testing), paired with HD vector cursor & click ripples. |
+| **02 · Brand Packaging, Presets & Intro/Outro Cards `v2.2`** | **6 bundled 1600×900 offline wallpapers** + custom image upload (with blur/dim), **macOS frosted window chrome** (dark/light, traffic lights, glass URL bar), 4 depth shadow presets, **Intro cover & Outro CTA cards** (offline vector QR code & custom QR/logo), plus 4 built-in Brand Presets and 1-click custom preset saving. |
+| **03 · Non-Destructive Multi-Track Studio (EDL)** | Clean raw capture + declarative `EditProject` JSON: clip split/trim/speed-ramp, clickable Intro/Outro timeline blocks, zoom/caption/privacy-blur tracks, aspect ratios (`16:9 / 9:16 / 1:1 / 4:3`), and full Undo/Redo. |
+| **04 · Multi-Engine AI Voiceover & Voice Cloning `v2.2`** | Supports **OpenAI-compatible TTS, Edge TTS, Browser native speech, and IndexTTS2 voice cloning** (5–15s mic recording or audio upload), 1-click batch caption narration with waveform visualization, and offline AAC muxing. |
+| **05 · AI-Native Dual-Environment Support** | **Recommended on Ego Browser** for zero-friction AI automation, fully compatible with standard Chrome MV3; exposes `window.__EGO_RECORDER__` & `window.__EGO_STUDIO__` plus a 1-click **Copy Agent Skill** button for Antigravity, Claude Code, Cursor, or Codex. |
+| **06 · Hardware MP4 & Cherry-Pick GIF Export** | WebCodecs H.264 + AAC + `mp4-muxer` (`2K / 1080p / 720p` dynamic Level selection) and Web Worker 256-color dithered GIF encoder with range trim and keyframe cherry-picking—seamlessly rendering Intro + Main + Outro. |
 
 ---
 
@@ -72,6 +72,13 @@ npm run build
 ---
 
 ## Changelog
+
+### v2.2.0 (2026-12-25)
+- **Brand Packaging & Presets**: Added 4 built-in Brand Presets (`SaaS Dark`, `Aurora Keynote`, `Executive Green`, `Clean Light`) plus 1-click custom preset saving/reuse across sessions.
+- **6 Offline Wallpapers & Custom Backgrounds**: Bundled six 1600×900 WebP wallpapers in `public/wallpapers/` with custom image upload, Gaussian blur, and dim controls, backed by IndexedDB v4 (`brandAssets`) and a 60fps synchronous offscreen image cache.
+- **macOS Window Chrome & Layered Shadows**: Added dark/light macOS window frame (traffic lights, glass address bar defaulting to the recorded domain, 1px highlight border) seamlessly integrated with WebGL2 3D floating cards and 3D homography alignment, plus 4 shadow depth presets.
+- **Intro Cover & Outro CTA Cards**: Added non-destructive Intro title cards and Outro CTA cards with offline vector QR code generation (`qrcode-generator`) or custom QR/logo uploads, synced across preview playback, multi-track timeline offsets, and WebCodecs MP4 / MediaRecorder / GIF export.
+- **Multi-Engine Voiceover & README Overhaul**: Documented multi-engine TTS support (OpenAI-compatible, Edge TTS, Browser native, IndexTTS2) and reorganized the core features matrix into 6 pillars.
 
 ### v2.1.0 (2026-12-13)
 - **Cinematic 3D Camera & Depth of Field (WebGL2)**: Added zero-dependency WebGL2 3D renderer with `Pitch / Yaw / Roll` + FOV perspective projection, 12-tap Poisson Disk true-depth DoF blur, vignette, dynamic focus-follow, and full-bleed / floating 3D card (padding-linked margin) modes with 1:1 WYSIWYG preview & MP4/WebM/GIF export.

@@ -4,6 +4,8 @@ import {
   Camera3DStyle,
   CaptionItem,
   EditProject,
+  ShadowStyle,
+  WindowChromeStyle,
   ZoomSegment,
 } from '../shared/edit-project';
 import {
@@ -13,9 +15,9 @@ import {
 } from '../shared/types';
 import {
   clampCameraCenter,
-  computeContentRect,
   computeSourceCrop,
 } from './camera-engine';
+import { drawCanvasBackground } from './card-renderer';
 import {
   Quad,
   projectQuadUv,
@@ -63,6 +65,131 @@ function drawRoundedRectPath(
   ctx.arcTo(x, y + h, x, y, radius);
   ctx.arcTo(x, y, x + w, y, radius);
   ctx.closePath();
+}
+
+function extractDisplayUrl(urlText?: string, sessionUrl?: string): string {
+  if (urlText && urlText.trim()) return urlText.trim();
+  if (sessionUrl && sessionUrl.trim()) {
+    try {
+      const parsed = new URL(sessionUrl);
+      const path = parsed.pathname === '/' ? '' : parsed.pathname;
+      return `${parsed.host}${path}`;
+    } catch {
+      return sessionUrl.trim();
+    }
+  }
+  return 'app.wosix.studio';
+}
+
+function computeChromeBarHeight(refHeight: number, chrome?: WindowChromeStyle): number {
+  if (!chrome?.enabled) return 0;
+  return Math.max(24, Math.min(44, Math.round(refHeight * 0.056)));
+}
+
+function drawWindowChromeBar(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  barH: number,
+  chrome: WindowChromeStyle,
+  displayUrl: string
+): void {
+  const isLight = chrome.theme === 'light';
+  ctx.save();
+
+  // Frosted titlebar background
+  ctx.fillStyle = isLight ? 'rgba(241, 245, 249, 0.96)' : 'rgba(24, 27, 36, 0.96)';
+  ctx.fillRect(x, y, w, barH);
+
+  // Subtle bottom divider
+  ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.1)' : 'rgba(255, 255, 255, 0.08)';
+  ctx.fillRect(x, y + barH - 1, w, 1);
+
+  const midY = y + barH / 2;
+
+  // macOS traffic lights
+  if (chrome.showTrafficLights) {
+    const dotR = Math.max(4, Math.min(6.5, barH * 0.165));
+    const dotGap = dotR * 3.1;
+    const startX = x + Math.max(14, barH * 0.48);
+    const colors = ['#ff5f57', '#febc2e', '#28c840'];
+    colors.forEach((color, idx) => {
+      ctx.beginPath();
+      ctx.arc(startX + idx * dotGap, midY, dotR, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+    });
+  }
+
+  // Simulated glass URL address bar
+  if (chrome.showAddressBar) {
+    const pillW = Math.min(w * 0.48, Math.max(150, w * 0.36));
+    const pillH = Math.max(16, Math.round(barH * 0.62));
+    const pillX = x + (w - pillW) / 2;
+    const pillY = midY - pillH / 2;
+
+    drawRoundedRectPath(ctx, pillX, pillY, pillW, pillH, pillH / 2);
+    ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.88)' : 'rgba(255, 255, 255, 0.08)';
+    ctx.fill();
+    ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.08)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    const fontSize = Math.max(10, Math.round(pillH * 0.52));
+    ctx.font = `500 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+    ctx.fillStyle = isLight ? '#475569' : '#cbd5e1';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(displayUrl, pillX + pillW / 2, midY + 0.5, pillW - 22);
+  }
+
+  ctx.restore();
+}
+
+function drawWindowShadow(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  cornerRadius: number,
+  padding: number,
+  shadow?: ShadowStyle
+): void {
+  if (shadow) {
+    if (!shadow.enabled || shadow.opacity <= 0.001) return;
+    const spread = Math.max(0, shadow.spread || 0);
+    ctx.save();
+    ctx.shadowColor = `rgba(2, 6, 23, ${Math.min(0.85, Math.max(0, shadow.opacity)).toFixed(3)})`;
+    ctx.shadowBlur = Math.max(0, shadow.blur);
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = Math.max(0, shadow.offsetY);
+    ctx.fillStyle = '#090d16';
+    drawRoundedRectPath(
+      ctx,
+      x - spread,
+      y - spread,
+      w + spread * 2,
+      h + spread * 2,
+      cornerRadius + spread * 0.5
+    );
+    ctx.fill();
+    ctx.restore();
+    return;
+  }
+
+  // Legacy default shadow when shadow config is absent
+  if (padding > 0) {
+    ctx.save();
+    ctx.shadowColor = 'rgba(2, 6, 23, 0.55)';
+    ctx.shadowBlur = Math.round(padding * 1.1);
+    ctx.shadowOffsetY = Math.round(padding * 0.35);
+    ctx.fillStyle = '#090d16';
+    drawRoundedRectPath(ctx, x, y, w, h, cornerRadius);
+    ctx.fill();
+    ctx.restore();
+  }
 }
 
 export function resolveCanvasDimensions(
@@ -500,6 +627,8 @@ export interface ProjectRenderMeta {
   is3d?: boolean;
   quad?: Quad;
   uvRect?: { u0: number; v0: number; u1: number; v1: number };
+  /** Fraction of 3D plane height occupied by top window chrome bar (0 when disabled) */
+  chromeTopRatio?: number;
 }
 
 export function unprojectCanvasToNorm(
@@ -511,7 +640,9 @@ export function unprojectCanvasToNorm(
   const uv = unprojectQuadPoint(meta.quad, x, y);
   if (!uv) return null;
   const nx = meta.uvRect.u0 + uv.u * (meta.uvRect.u1 - meta.uvRect.u0);
-  const ny = meta.uvRect.v0 + uv.v * (meta.uvRect.v1 - meta.uvRect.v0);
+  const texV = meta.uvRect.v0 + uv.v * (meta.uvRect.v1 - meta.uvRect.v0);
+  const topRatio = meta.chromeTopRatio ?? 0;
+  const ny = topRatio > 0 ? (texV - topRatio) / Math.max(1e-6, 1 - topRatio) : texV;
   return {
     nx: Math.min(1, Math.max(0, nx)),
     ny: Math.min(1, Math.max(0, ny)),
@@ -529,8 +660,10 @@ export function projectNormToCanvas(
   if (Math.abs(du) < 1e-9 || Math.abs(dv) < 1e-9) return null;
   const clampedNx = Math.min(1, Math.max(0, nx));
   const clampedNy = Math.min(1, Math.max(0, ny));
+  const topRatio = meta.chromeTopRatio ?? 0;
+  const texV = topRatio + clampedNy * (1 - topRatio);
   const u = (clampedNx - meta.uvRect.u0) / du;
-  const v = (clampedNy - meta.uvRect.v0) / dv;
+  const v = (texV - meta.uvRect.v0) / dv;
   return projectQuadUv(meta.quad, u, v);
 }
 
@@ -543,14 +676,22 @@ function renderCinematicFrame(
   cursorTrack: CursorSample[],
   contentRect: { x: number; y: number; width: number; height: number },
   camera: CameraState,
-  camera3d: Camera3DStyle
+  camera3d: Camera3DStyle,
+  sessionUrl?: string
 ): ProjectRenderMeta | null {
   const outWidth = ctx.canvas.width;
   const outHeight = ctx.canvas.height;
   if (contentRect.width <= 0 || contentRect.height <= 0) return null;
 
-  const planeW = Math.min(2560, Math.max(2, Math.round(contentRect.width)));
-  const planeH = Math.max(2, Math.round((planeW * contentRect.height) / contentRect.width));
+  const chrome = project.style.windowChrome;
+  const showChromeIn3d = Boolean(chrome?.enabled && !camera3d.fullBleed);
+
+  const videoPlaneW = Math.min(2560, Math.max(2, Math.round(contentRect.width)));
+  const videoPlaneH = Math.max(2, Math.round((videoPlaneW * contentRect.height) / contentRect.width));
+  const chromeBarH = showChromeIn3d ? computeChromeBarHeight(videoPlaneH, chrome) : 0;
+  const planeW = videoPlaneW;
+  const planeH = videoPlaneH + chromeBarH;
+
   const pageCanvas = getPageCanvas(planeW, planeH);
   if (!pageCanvas) return null;
 
@@ -560,6 +701,19 @@ function renderCinematicFrame(
   pageCtx.clearRect(0, 0, planeW, planeH);
   pageCtx.imageSmoothingEnabled = true;
   pageCtx.imageSmoothingQuality = 'high';
+
+  if (showChromeIn3d && chrome && chromeBarH > 0) {
+    drawWindowChromeBar(
+      pageCtx,
+      0,
+      0,
+      planeW,
+      chromeBarH,
+      chrome,
+      extractDisplayUrl(chrome.urlText, sessionUrl)
+    );
+  }
+
   pageCtx.drawImage(
     source,
     contentRect.x,
@@ -567,18 +721,27 @@ function renderCinematicFrame(
     contentRect.width,
     contentRect.height,
     0,
-    0,
-    planeW,
-    planeH
+    chromeBarH,
+    videoPlaneW,
+    videoPlaneH
   );
 
   drawPageAnnotations(pageCtx, project, sourceMs, {
-    mapPoint: (nx, ny) => ({ x: nx * planeW, y: ny * planeH }),
-    refWidth: planeW,
-    refHeight: planeH,
+    mapPoint: (nx, ny) => ({ x: nx * videoPlaneW, y: chromeBarH + ny * videoPlaneH }),
+    refWidth: videoPlaneW,
+    refHeight: videoPlaneH,
   });
 
-  const result = renderCinematicPlane(ctx, pageCanvas, camera, camera3d, project.style.padding);
+  const chromeTopRatio = chromeBarH / Math.max(1, planeH);
+  const adjustedCamera: CameraState =
+    chromeTopRatio > 0
+      ? {
+          ...camera,
+          y: chromeTopRatio + camera.y * (1 - chromeTopRatio),
+        }
+      : camera;
+
+  const result = renderCinematicPlane(ctx, pageCanvas, adjustedCamera, camera3d, project.style.padding);
   if (!result) return null;
 
   const { quad, uvRect } = result;
@@ -606,6 +769,7 @@ function renderCinematicFrame(
     is3d: true,
     quad,
     uvRect,
+    chromeTopRatio,
   };
 
   // 光标与点击波纹在屏幕空间清晰绘制，并裁剪在 3D 四边形内
@@ -636,7 +800,8 @@ export function renderProjectFrame(
   project: EditProject,
   sourceMs: number,
   events: InteractionEvent[],
-  cursorTrack: CursorSample[]
+  cursorTrack: CursorSample[],
+  sessionUrl?: string
 ): ProjectRenderMeta | null {
   const outWidth = ctx.canvas.width;
   const outHeight = ctx.canvas.height;
@@ -645,8 +810,6 @@ export function renderProjectFrame(
   }
 
   const style = project.style;
-  // Raw recordings from offscreen.ts already strip tabCapture letterbox/pillarbox bars during capture.
-  // Re-running computeContentRect against project.viewportWidth/Height would double-crop real page edges.
   const contentRect = { x: 0, y: 0, width: srcWidth, height: srcHeight };
   const camera = evaluateCameraAtSourceTime(project.zooms, sourceMs);
   const crop = computeSourceCrop(srcWidth, srcHeight, camera, contentRect);
@@ -657,12 +820,8 @@ export function renderProjectFrame(
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
-  const [c1, c2] = style.backgroundGradient;
-  const grad = ctx.createLinearGradient(0, 0, outWidth, outHeight);
-  grad.addColorStop(0, c1);
-  grad.addColorStop(1, c2);
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, outWidth, outHeight);
+  // Background layer: gradient / built-in wallpaper / custom image + blur + dim
+  drawCanvasBackground(ctx, style, outWidth, outHeight);
 
   const camera3d = style.camera3d;
   if (camera3d?.enabled) {
@@ -675,49 +834,66 @@ export function renderProjectFrame(
       cursorTrack,
       contentRect,
       camera,
-      camera3d
+      camera3d,
+      sessionUrl
     );
     if (meta3d) {
       drawCaptionsAndWatermark(ctx, project, sourceMs, outWidth, outHeight);
       ctx.restore();
       return meta3d;
     }
-    // 返回 null 时静默继续走原 2D 路径
+    // Fall back silently to 2D pipeline if WebGL2 unavailable
   }
 
   const maxW = Math.max(10, outWidth - padding * 2);
   const maxH = Math.max(10, outHeight - padding * 2);
+  const chrome = style.windowChrome;
+  const chromeEnabled = Boolean(chrome?.enabled);
+  const chromeBarH = chromeEnabled ? computeChromeBarHeight(maxH, chrome) : 0;
+
+  const availVideoH = Math.max(10, maxH - chromeBarH);
   const contentAspect = contentRect.width / contentRect.height;
   let destW = maxW;
-  let destH = maxH;
-  if (maxW / maxH > contentAspect) {
-    destH = maxH;
-    destW = maxH * contentAspect;
+  let destH = availVideoH;
+  if (maxW / availVideoH > contentAspect) {
+    destH = availVideoH;
+    destW = availVideoH * contentAspect;
   } else {
     destW = maxW;
     destH = maxW / contentAspect;
   }
-  const destX = (outWidth - destW) / 2;
-  const destY = (outHeight - destH) / 2;
-  const cornerRadius = padding > 0 ? Math.max(0, style.borderRadius) : 0;
 
-  if (padding > 0) {
-    ctx.save();
-    ctx.shadowColor = 'rgba(2, 6, 23, 0.55)';
-    ctx.shadowBlur = Math.round(padding * 1.1);
-    ctx.shadowOffsetY = Math.round(padding * 0.35);
-    ctx.fillStyle = '#090d16';
-    drawRoundedRectPath(ctx, destX, destY, destW, destH, cornerRadius);
-    ctx.fill();
-    ctx.restore();
-  }
+  const winW = destW;
+  const winH = destH + chromeBarH;
+  const winX = (outWidth - winW) / 2;
+  const winY = (outHeight - winH) / 2;
+  const destX = winX;
+  const destY = winY + chromeBarH;
+  const cornerRadius = padding > 0 || chromeEnabled ? Math.max(0, style.borderRadius) : 0;
 
-  // Draw cropped & zoomed video inside rounded viewport
+  // Drop shadow behind window frame
+  drawWindowShadow(ctx, winX, winY, winW, winH, cornerRadius, padding, style.shadow);
+
+  // Clip entire window (chrome bar + video viewport) to rounded rect
   ctx.save();
   if (cornerRadius > 0) {
-    drawRoundedRectPath(ctx, destX, destY, destW, destH, cornerRadius);
+    drawRoundedRectPath(ctx, winX, winY, winW, winH, cornerRadius);
     ctx.clip();
   }
+
+  if (chromeEnabled && chrome && chromeBarH > 0) {
+    drawWindowChromeBar(
+      ctx,
+      winX,
+      winY,
+      winW,
+      chromeBarH,
+      chrome,
+      extractDisplayUrl(chrome.urlText, sessionUrl)
+    );
+  }
+
+  // Draw cropped & zoomed video inside viewport (below chrome bar)
   ctx.drawImage(source, crop.sx, crop.sy, crop.sw, crop.sh, destX, destY, destW, destH);
 
   const mapPoint = (nx: number, ny: number): { x: number; y: number } => {
@@ -749,13 +925,22 @@ export function renderProjectFrame(
 
   ctx.restore();
 
-  if (padding > 0 && cornerRadius > 0) {
-    ctx.save();
-    drawRoundedRectPath(ctx, destX, destY, destW, destH, cornerRadius);
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    ctx.restore();
+  // 1px highlight border around the window frame
+  if (cornerRadius > 0 && (padding > 0 || chromeEnabled)) {
+    const borderAlpha = chromeEnabled
+      ? Math.min(0.6, Math.max(0, chrome?.borderOpacity ?? 0.25))
+      : 0.25;
+    if (borderAlpha > 0.005) {
+      ctx.save();
+      drawRoundedRectPath(ctx, winX, winY, winW, winH, cornerRadius);
+      ctx.strokeStyle =
+        chromeEnabled && chrome?.theme === 'light'
+          ? `rgba(15, 23, 42, ${(borderAlpha * 0.45).toFixed(3)})`
+          : `rgba(255, 255, 255, ${borderAlpha.toFixed(3)})`;
+      ctx.lineWidth = chromeEnabled ? 1 : 1.5;
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
   // 4 & 5. Active Captions & Optional Brand Watermark

@@ -2,11 +2,11 @@
 
 ![Wosix Studio 2.0 Hero Banner](./assets/wosix-promo-hero.png)
 
-# Wosix Studio 2.0
+# Wosix Studio 2.2
 
 **简体中文** | [English](./README.en.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md)
 
-**AI 友好型 Web 演示录制与非破坏性多轨剪辑浏览器插件（优先推荐 Ego 浏览器，兼容 Chrome）**
+**AI 友好型 Web 演示录制、品牌包装与非破坏性多轨剪辑浏览器插件（优先推荐 Ego 浏览器，兼容 Chrome）**
 
 [![Ego Browser](https://img.shields.io/badge/Recommended-Ego%20Browser-7C5CFF?style=flat-square)](https://github.com)
 [![Manifest V3](https://img.shields.io/badge/Compatible-Chrome%20MV3-4285F4?style=flat-square&logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/mv3/)
@@ -51,12 +51,12 @@
 
 | 能力模块 | 亮点说明 |
 | --- | --- |
-| **01 · 电影级聚焦放大与鼠标轨迹** | 临界阻尼弹簧物理插值（`Slow / Smooth / Snappy` 三档护眼曲线），点击/输入/划选自动聚焦，自带**高清矢量光标、渐隐轨迹、点击波纹、聚焦光环**，自动扣除 `tabCapture` 黑边实现像素级对齐。 |
-| **02 · AI-Native 协议 + 一键复制 Skill** | 页面 `MAIN` 世界暴露自描述 `window.__EGO_RECORDER__`，支持贝塞尔曲线拟人移鼠与逐字打字；插件弹窗内置 **「一键复制 Agent Skill」**，直接粘贴给 Antigravity / Claude Code / Cursor / Codex 即可自动安装使用。 |
-| **03 · Wosix Studio 2.0 非破坏性多轨剪辑** | 录制原始干净画面 + 声明式 `EditProject` JSON（EDL），支持**视频轨切断/删段/局部变速、独立缩放镜头轨、AI 字幕轨、隐私模糊打码轨、画布比例（16:9 / 9:16 / 1:1 / 4:3）与品牌水印**，全程支持 `Cmd+Z` 撤销重做。 |
-| **04 · 声音克隆 + 自动语音讲解** | 原生接入 **IndexTTS2**，支持**麦克风现场录 5–15 秒或上传音频一键克隆音色**、按字幕轨一键批量合成 WAV 讲解并渲染翠绿波形配音轨，Web Audio 实时同步预览并混流导出**有声 MP4/WebM**。 |
-| **05 · 帧精选高清 GIF & 极速 MP4 导出** | 视频导出优先启用 **WebCodecs 硬件 H.264 + `mp4-muxer`**；GIF 导出内置 Web Worker 256 色调色板与抖动算法，支持「区间裁剪」与「交互关键帧 Cherry-Pick 自由选帧」双模式。 |
-| **06 · 3D 电影镜头与浅景深虚化** | 零依赖 **WebGL2** 渲染管线，支持 3D 透视倾斜（`Pitch / Yaw / Roll`）、基于真实深度的 12-tap Poisson Disk **浅景深虚化（DoF）**、暗角、焦点动态跟拍、铺满画布 / 3D 悬浮卡片（联动内边距留白）双模式，且支持 3D 视角下的画布交互标注与自然语言 AI 导演指令一键开关。 |
+| **01 · 电影级 3D 镜头、弹簧聚焦与鼠标轨迹** | 临界阻尼弹簧物理插值（`Slow / Smooth / Snappy`）+ 零依赖 **WebGL2 3D 渲染管线**（`Pitch / Yaw / Roll` 透视倾斜、12-tap Poisson Disk 真实深度 **DoF 浅景深虚化**、焦点跟拍、悬浮卡片双模式与 3D 反投影交互），自带高清矢量光标、渐隐轨迹与点击波纹。 |
+| **02 · 品牌包装、模板（Preset）与片头片尾卡 `v2.2`** | 内置 **6 套 1600×900 高质感离线壁纸** + 自定义图片上传（支持背景模糊/压暗）、**macOS 拟态浏览器窗框**（深/浅色、红绿灯与玻璃地址栏）、4 档深度阴影预设、**品牌片头封面与片尾 CTA 转化卡**（内置零网络矢量二维码生成 & 自定义二维码/Logo），支持 4 套内置品牌模板与一键保存自定义 Preset。 |
+| **03 · 非破坏性多轨剪辑工作台（EDL）** | 录制原始干净画面 + 声明式 `EditProject` JSON，支持视频轨切断/删段/局部变速、片头片尾时间块、独立缩放镜头轨、AI 字幕轨、自动隐私脱敏打码轨、画布比例（`16:9 / 9:16 / 1:1 / 4:3`）与 `Cmd+Z` 全链路撤销重做。 |
+| **04 · 多引擎 AI 语音讲解与声音克隆 `v2.2`** | 兼容 **OpenAI-compatible TTS / Edge TTS 免费神经语音 / 浏览器原生朗读 / IndexTTS2 声音克隆**（支持 5–15 秒麦克风直录或上传音频克隆音色），按字幕轨一键批量合成配音并绘制波形轨，离线混流导出有声 MP4/WebM。 |
+| **05 · AI-Native 协议 + 双环境适配** | **优先推荐 Ego 浏览器**（零摩擦 AI 驱动），同时完全兼容标准 Chrome MV3；暴露 `window.__EGO_RECORDER__` 与 `window.__EGO_STUDIO__` 全链路协议，弹窗内置「一键复制 Agent Skill」，直接接入 Antigravity / Claude Code / Cursor / Codex。 |
+| **06 · 硬件加速 MP4 & 帧精选高清 GIF 导出** | 视频导出优先启用 **WebCodecs 硬件 H.264 + AAC + `mp4-muxer`**（支持 `2K / 1080p / 720p` 三档与动态 Level 适配）；GIF 导出内置 Web Worker 256 色调色板与抖动算法，支持区间裁剪与交互关键帧 Cherry-Pick 自由选帧，片头/正片/片尾无缝合成。 |
 
 ---
 
@@ -161,6 +161,13 @@ npm run build       # 构建生产级 Chrome MV3 插件到 dist/
 ---
 
 ## 版本迭代记录
+
+### v2.2.0（2026-12-25）
+- **品牌包装与模板体系（Brand Presets）**：新增 4 套开箱即用的内置品牌模板（`SaaS 暗黑演示` / `极光发布会` / `商务墨绿` / `极简白底`），并支持将当前整套包装（壁纸、窗框、阴影、Logo、片头/片尾文案）一键保存为自定义模板，跨会话复用。
+- **内置 6 套离线壁纸与自定义背景**：打包 6 张 1600×900 WebP 高质感壁纸（`黑曜石丝绸 / 极光玻璃 / 暖沙丘 / 雪山云雾 / 翡翠流光 / 钛金属暗调`）至 `public/wallpapers/`，支持上传自定义背景图、背景高斯模糊与压暗调节；新增 IndexedDB v4 `brandAssets` 独立表与 60fps 同步离屏缓存。
+- **macOS 拟态浏览器窗框与分层阴影**：新增深/浅色 macOS 窗框（红绿灯按钮、默认取自录制域名的居中玻璃地址栏、1px 高光描边），并与 WebGL2 3D 悬浮卡片深度集成、自动对齐反投影坐标；新增 4 档深度阴影预设与精细参数滑块。
+- **品牌片头封面与片尾 CTA 转化卡**：支持非破坏性拼接片头封面（徽章/Logo/大标题/副标题/章节进度条）与片尾 CTA 转化卡（内置离线矢量二维码生成与自定义二维码图片、网址胶囊、底部说明），完整打通实时预览、多轨时间轴偏移与 WebCodecs MP4 / MediaRecorder / GIF 双引擎导出。
+- **多引擎 AI 配音与文档重整**：配音能力覆盖 OpenAI-compatible、Edge TTS、浏览器原生与 IndexTTS2 声音克隆；同步重整中英文 README 核心特性矩阵。
 
 ### v2.1.0（2026-12-13）
 - **3D 电影镜头与浅景深虚化（WebGL2）**：新增零依赖 WebGL2 3D 渲染管线，支持 3D 透视倾斜（`Pitch / Yaw / Roll` + FOV）、12-tap Poisson Disk 真实深度景深虚化（DoF）、暗角、动态焦点跟拍、铺满画布 / 3D 悬浮卡片（联动内边距 Padding 自由调节留白）双模式，预览与 MP4/WebM/GIF 导出 1:1 一致。

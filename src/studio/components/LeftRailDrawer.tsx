@@ -1,11 +1,14 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Check,
   EyeOff,
   Film,
   Focus,
   HardDrive,
+  ImagePlus,
   Mic,
   Palette,
+  Plus,
   RotateCcw,
   Scissors,
   Send,
@@ -16,7 +19,29 @@ import {
   Wand2,
 } from 'lucide-react';
 import { DetectedIdleSpan } from '../../core/ai-editor-ops';
-import { AudioClip, EditProject } from '../../shared/edit-project';
+import { invalidateBrandAsset, preloadBrandAsset } from '../../core/asset-cache';
+import {
+  loadCustomBrandPresets,
+  saveBrandAsset,
+  saveCustomBrandPresets,
+} from '../../core/storage';
+import {
+  applyBrandPreset,
+  BrandPreset,
+  BUILTIN_BRAND_PRESETS,
+  BUILTIN_WALLPAPERS,
+  createCustomBrandPreset,
+  resolveWallpaperUrl,
+} from '../../shared/brand-presets';
+import {
+  AudioClip,
+  CanvasStyle,
+  createDefaultBackgroundStyle,
+  createDefaultIntroCardStyle,
+  createDefaultOutroCardStyle,
+  createDefaultWindowChromeStyle,
+  EditProject,
+} from '../../shared/edit-project';
 import { DraftSessionMeta, RecordingSessionMeta } from '../../shared/types';
 import { StudioSelection } from './MultiTrackTimeline';
 import { VoiceoverPanel } from './VoiceoverPanel';
@@ -51,6 +76,8 @@ interface LeftRailDrawerProps {
   onUpdateAudioClips: (nextClips: AudioClip[], undoLabel: string) => void;
   onSeekOutput: (outputMs: number) => void;
   onNotify: (msg: string) => void;
+  onUpdateProject?: (updater: (prev: EditProject) => EditProject, label?: string) => void;
+  onClearSelection?: () => void;
 }
 
 function formatDur(ms: number): string {
@@ -88,9 +115,85 @@ export const LeftRailDrawer: React.FC<LeftRailDrawerProps> = React.memo(({
   onUpdateAudioClips,
   onSeekOutput,
   onNotify,
+  onUpdateProject,
+  onClearSelection,
 }) => {
   const [prompt, setPrompt] = useState('');
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [customPresets, setCustomPresets] = useState<BrandPreset[]>([]);
+  const [addingPreset, setAddingPreset] = useState(false);
+  const [newPresetName, setNewPresetName] = useState('');
+  const customBgInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    loadCustomBrandPresets()
+      .then(setCustomPresets)
+      .catch(() => {});
+  }, []);
+
+  const updateStyle = (partial: Partial<CanvasStyle>, label = '更新包装样式') => {
+    if (!onUpdateProject) return;
+    onUpdateProject(
+      (prev) => ({
+        ...prev,
+        style: { ...prev.style, ...partial },
+      }),
+      label
+    );
+  };
+
+  const handleApplyPreset = (preset: BrandPreset) => {
+    if (!onUpdateProject) return;
+    onUpdateProject(
+      (prev) => ({
+        ...prev,
+        style: applyBrandPreset(prev.style, preset),
+      }),
+      `应用品牌模板：${preset.name}`
+    );
+    onClearSelection?.();
+    onNotify(`已应用「${preset.name}」品牌模板（Cmd+Z 可撤销）`);
+  };
+
+  const handleSaveCustomPreset = async () => {
+    if (!project) return;
+    const name = newPresetName.trim() || `我的模板 ${customPresets.length + 1}`;
+    const preset = createCustomBrandPreset(name, project.style);
+    const nextList = [preset, ...customPresets];
+    setCustomPresets(nextList);
+    setNewPresetName('');
+    setAddingPreset(false);
+    await saveCustomBrandPresets(nextList);
+    onNotify(`已保存自定义模板「${preset.name}」`);
+  };
+
+  const handleDeleteCustomPreset = async (id: string) => {
+    const nextList = customPresets.filter((p) => p.id !== id);
+    setCustomPresets(nextList);
+    await saveCustomBrandPresets(nextList);
+    onNotify('已删除自定义模板');
+  };
+
+  const handleUploadCustomBg = async (file: File | undefined) => {
+    if (!file || !project || !onUpdateProject) return;
+    const key = `bg_${Date.now().toString(36)}`;
+    await saveBrandAsset(key, file);
+    invalidateBrandAsset(key);
+    await preloadBrandAsset(key);
+    const prevBg = project.style.background ?? createDefaultBackgroundStyle();
+    updateStyle(
+      {
+        background: {
+          ...prevBg,
+          type: 'custom-image',
+          customImageKey: key,
+        },
+        activePresetId: undefined,
+      },
+      '上传自定义背景图'
+    );
+    onNotify(`已设置自定义背景：${file.name}`);
+  };
 
   const railItems: Array<{ id: RailTab; label: string; icon: React.ReactNode }> = [
     { id: 'media', label: '媒体', icon: <Film size={16} /> },
@@ -558,11 +661,327 @@ export const LeftRailDrawer: React.FC<LeftRailDrawerProps> = React.memo(({
           )}
 
           {activeTab === 'style' && (
-            <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <strong style={{ fontSize: 12.5 }}>画布与品牌包装</strong>
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.6 }}>
-                在右侧检查器的「画布 / 动效 / 光标」分段中，可实时切换 16:9 / 9:16 / 1:1 比例、渐变背景、圆角边距与品牌水印。
+            <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 12, height: '100%', overflowY: 'auto' }}>
+              <div className="between">
+                <strong style={{ fontSize: 12.5 }}>品牌模板库</strong>
+                {project && (
+                  <button
+                    className="studio-icon-btn active"
+                    style={{ padding: '2px 7px', fontSize: 10.5 }}
+                    onClick={() => setAddingPreset((v) => !v)}
+                  >
+                    <Plus size={11} /> 存为模板
+                  </button>
+                )}
               </div>
+
+              {addingPreset && project && (
+                <div style={{ display: 'flex', gap: 5 }}>
+                  <input
+                    autoFocus
+                    value={newPresetName}
+                    onChange={(e) => setNewPresetName(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && handleSaveCustomPreset()}
+                    placeholder="输入模板名称..."
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      padding: '5px 7px',
+                      fontSize: 11,
+                      background: 'var(--bg-base)',
+                      border: '1px solid var(--border-active)',
+                      borderRadius: 7,
+                    }}
+                  />
+                  <button
+                    className="studio-cta-btn"
+                    style={{ padding: '4px 8px', fontSize: 11 }}
+                    onClick={handleSaveCustomPreset}
+                  >
+                    <Check size={12} />
+                  </button>
+                </div>
+              )}
+
+              {/* Built-in + Custom Brand Presets */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                {[...BUILTIN_BRAND_PRESETS, ...customPresets].map((preset) => {
+                  const isActive = project?.style.activePresetId === preset.id;
+                  const wpUrl = preset.previewWallpaperId
+                    ? resolveWallpaperUrl(preset.previewWallpaperId)
+                    : null;
+                  return (
+                    <div
+                      key={preset.id}
+                      onClick={() => handleApplyPreset(preset)}
+                      style={{
+                        padding: 8,
+                        borderRadius: 9,
+                        cursor: 'pointer',
+                        background: isActive ? 'rgba(124, 92, 255, 0.16)' : 'var(--bg-elevated)',
+                        border: isActive
+                          ? '1.5px solid #00d2ff'
+                          : '1px solid var(--border-hairline)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                      }}
+                    >
+                      <div
+                        style={{
+                          width: 44,
+                          height: 28,
+                          borderRadius: 6,
+                          flexShrink: 0,
+                          overflow: 'hidden',
+                          background: `linear-gradient(135deg, ${preset.previewGradient[0]}, ${preset.previewGradient[1]})`,
+                          border: '1px solid rgba(255,255,255,0.14)',
+                        }}
+                      >
+                        {wpUrl && (
+                          <img
+                            src={wpUrl}
+                            alt={preset.name}
+                            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                          />
+                        )}
+                      </div>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div className="between" style={{ gap: 4 }}>
+                          <strong
+                            style={{
+                              fontSize: 11.5,
+                              color: 'var(--text-primary)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {preset.name}
+                          </strong>
+                          {!preset.builtIn && (
+                            <button
+                              className="studio-icon-btn"
+                              style={{ padding: 2 }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDeleteCustomPreset(preset.id);
+                              }}
+                              title="删除自定义模板"
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          )}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 10,
+                            color: 'var(--text-muted)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {preset.description}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* 6 Built-in Wallpapers + Custom Upload + Gradient */}
+              {project && (
+                <>
+                  <div style={{ borderTop: '1px solid var(--border-hairline)', paddingTop: 10 }}>
+                    <div className="between" style={{ marginBottom: 7 }}>
+                      <strong style={{ fontSize: 12 }}>内置高清壁纸</strong>
+                      <button
+                        className="studio-icon-btn"
+                        style={{ padding: '2px 6px', fontSize: 10 }}
+                        onClick={() => {
+                          const prevBg = project.style.background ?? createDefaultBackgroundStyle();
+                          updateStyle(
+                            {
+                              background: { ...prevBg, type: 'gradient' },
+                              activePresetId: undefined,
+                            },
+                            '切回极简渐变背景'
+                          );
+                        }}
+                      >
+                        极简渐变
+                      </button>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
+                      {BUILTIN_WALLPAPERS.map((wp) => {
+                        const active =
+                          project.style.background?.type === 'wallpaper' &&
+                          project.style.background.wallpaperId === wp.id;
+                        const url = resolveWallpaperUrl(wp.id);
+                        return (
+                          <button
+                            key={wp.id}
+                            title={`${wp.name} · ${wp.sceneHint}`}
+                            onClick={() => {
+                              const prevBg = project.style.background ?? createDefaultBackgroundStyle();
+                              updateStyle(
+                                {
+                                  backgroundGradient: wp.fallbackGradient,
+                                  background: {
+                                    ...prevBg,
+                                    type: 'wallpaper',
+                                    wallpaperId: wp.id,
+                                  },
+                                  activePresetId: undefined,
+                                },
+                                `切换壁纸：${wp.name}`
+                              );
+                            }}
+                            style={{
+                              position: 'relative',
+                              height: 44,
+                              padding: 0,
+                              borderRadius: 7,
+                              overflow: 'hidden',
+                              border: active ? '2px solid #00d2ff' : '1px solid var(--border-hover)',
+                              background: `linear-gradient(135deg, ${wp.fallbackGradient[0]}, ${wp.fallbackGradient[1]})`,
+                            }}
+                          >
+                            {url && (
+                              <img
+                                src={url}
+                                alt={wp.name}
+                                style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                              />
+                            )}
+                            <span
+                              style={{
+                                position: 'absolute',
+                                left: 0,
+                                right: 0,
+                                bottom: 0,
+                                fontSize: 9,
+                                padding: '1px 3px',
+                                background: 'rgba(2,6,23,0.68)',
+                                color: '#f8fafc',
+                                textAlign: 'center',
+                              }}
+                            >
+                              {wp.name}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <input
+                      ref={customBgInputRef}
+                      type="file"
+                      accept="image/*"
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        handleUploadCustomBg(e.target.files?.[0]);
+                        e.target.value = '';
+                      }}
+                    />
+                    <button
+                      className="studio-icon-btn"
+                      style={{
+                        width: '100%',
+                        justifyContent: 'center',
+                        marginTop: 7,
+                        padding: '6px 8px',
+                        fontSize: 11,
+                        background: 'var(--bg-elevated)',
+                      }}
+                      onClick={() => customBgInputRef.current?.click()}
+                    >
+                      <ImagePlus size={12} /> 上传自定义背景图
+                    </button>
+                  </div>
+
+                  {/* Quick Packaging Toggles */}
+                  <div
+                    style={{
+                      borderTop: '1px solid var(--border-hairline)',
+                      paddingTop: 10,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <strong style={{ fontSize: 12 }}>快捷开关</strong>
+                    {(() => {
+                      const chrome = project.style.windowChrome ?? createDefaultWindowChromeStyle();
+                      const intro = project.style.introCard ?? createDefaultIntroCardStyle();
+                      const outro = project.style.outroCard ?? createDefaultOutroCardStyle();
+                      return (
+                        <>
+                          <div className="between" style={{ fontSize: 11.5 }}>
+                            <span>macOS 浏览器外壳</span>
+                            <button
+                              type="button"
+                              className={`studio-switch ${chrome.enabled ? 'on' : ''}`}
+                              onClick={() =>
+                                updateStyle(
+                                  { windowChrome: { ...chrome, enabled: !chrome.enabled } },
+                                  chrome.enabled ? '关闭浏览器外壳' : '开启浏览器外壳'
+                                )
+                              }
+                            />
+                          </div>
+                          <div className="between" style={{ fontSize: 11.5 }}>
+                            <span>模拟地址栏</span>
+                            <button
+                              type="button"
+                              className={`studio-switch ${chrome.enabled && chrome.showAddressBar ? 'on' : ''}`}
+                              onClick={() =>
+                                updateStyle(
+                                  {
+                                    windowChrome: {
+                                      ...chrome,
+                                      enabled: true,
+                                      showAddressBar: !chrome.showAddressBar,
+                                    },
+                                  },
+                                  '切换模拟地址栏'
+                                )
+                              }
+                            />
+                          </div>
+                          <div className="between" style={{ fontSize: 11.5 }}>
+                            <span>片头标题卡</span>
+                            <button
+                              type="button"
+                              className={`studio-switch ${intro.enabled ? 'on' : ''}`}
+                              onClick={() =>
+                                updateStyle(
+                                  { introCard: { ...intro, enabled: !intro.enabled } },
+                                  intro.enabled ? '关闭片头标题卡' : '开启片头标题卡'
+                                )
+                              }
+                            />
+                          </div>
+                          <div className="between" style={{ fontSize: 11.5 }}>
+                            <span>片尾 CTA 落版</span>
+                            <button
+                              type="button"
+                              className={`studio-switch ${outro.enabled ? 'on' : ''}`}
+                              onClick={() =>
+                                updateStyle(
+                                  { outroCard: { ...outro, enabled: !outro.enabled } },
+                                  outro.enabled ? '关闭片尾落版' : '开启片尾落版'
+                                )
+                              }
+                            />
+                          </div>
+                        </>
+                      );
+                    })()}
+                  </div>
+                </>
+              )}
             </div>
           )}
         </aside>

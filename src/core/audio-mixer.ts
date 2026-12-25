@@ -1,5 +1,6 @@
 import { AudioClip } from '../shared/edit-project';
 import { getAudioBlob } from './storage';
+import { speakBrowserText, stopBrowserSpeech } from './tts-client';
 
 /**
  * Web Audio playback & export mixer for Studio 2.0 voiceover clips.
@@ -8,6 +9,7 @@ export class AudioTrackMixer {
   private ctx: AudioContext | null = null;
   private bufferCache = new Map<string, AudioBuffer>();
   private activeSources: AudioBufferSourceNode[] = [];
+  private speechTimers: number[] = [];
   private muted = false;
 
   private ensureContext(): AudioContext {
@@ -47,6 +49,11 @@ export class AudioTrackMixer {
       }
     }
     this.activeSources = [];
+    for (const timer of this.speechTimers) {
+      window.clearTimeout(timer);
+    }
+    this.speechTimers = [];
+    stopBrowserSpeech();
   }
 
   /**
@@ -56,10 +63,29 @@ export class AudioTrackMixer {
     this.stopAll();
     if (this.muted || !clips.length) return;
 
+    const audioClips = clips.filter((c) => !c.browserPreview && Boolean(c.audioBlobKey));
+    const browserClips = clips.filter((c) => c.browserPreview || !c.audioBlobKey);
+
+    // Schedule live preview utterances for browser-native TTS clips
+    for (const clip of browserClips) {
+      if (clip.startMs + clip.durationMs <= fromOutputMs) continue;
+      if (clip.startMs >= fromOutputMs) {
+        const delayMs = Math.max(0, clip.startMs - fromOutputMs);
+        const timer = window.setTimeout(() => {
+          if (!this.muted) {
+            speakBrowserText(clip.text, clip.voice, 1.0, Math.min(1, clip.volume ?? 1));
+          }
+        }, delayMs);
+        this.speechTimers.push(timer);
+      }
+    }
+
+    if (!audioClips.length) return;
+
     const ctx = this.ensureContext();
     const baseCtxTime = ctx.currentTime + 0.02;
 
-    for (const clip of clips) {
+    for (const clip of audioClips) {
       const clipEndMs = clip.startMs + clip.durationMs;
       if (clipEndMs <= fromOutputMs) continue;
 
@@ -102,7 +128,8 @@ export class AudioTrackMixer {
  * for real-time MediaRecorder video+audio muxing.
  */
 export async function createExportAudioTrack(
-  clips: AudioClip[]
+  clips: AudioClip[],
+  offsetMs = 0
 ): Promise<{
   audioTrack: MediaStreamTrack | null;
   start: () => void;
@@ -117,6 +144,7 @@ export async function createExportAudioTrack(
   const loaded: Array<{ clip: AudioClip; buffer: AudioBuffer }> = [];
 
   for (const clip of clips) {
+    if (clip.browserPreview || !clip.audioBlobKey) continue;
     const blob = await getAudioBlob(clip.audioBlobKey).catch(() => null);
     if (!blob) continue;
     try {
@@ -139,6 +167,7 @@ export async function createExportAudioTrack(
       ctx.resume().catch(() => {});
     }
     const baseTime = ctx.currentTime + 0.03;
+    const safeOffsetSec = Math.max(0, offsetMs) / 1000;
     for (const { clip, buffer } of loaded) {
       const src = ctx.createBufferSource();
       src.buffer = buffer;
@@ -146,7 +175,7 @@ export async function createExportAudioTrack(
       gain.gain.value = Math.max(0, Math.min(2, clip.volume ?? 1));
       src.connect(gain);
       gain.connect(dest);
-      src.start(baseTime + Math.max(0, clip.startMs) / 1000, 0);
+      src.start(baseTime + safeOffsetSec + Math.max(0, clip.startMs) / 1000, 0);
       sources.push(src);
     }
   };

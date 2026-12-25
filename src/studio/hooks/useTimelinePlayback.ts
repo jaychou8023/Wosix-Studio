@@ -1,6 +1,14 @@
 import { RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AudioTrackMixer } from '../../core/audio-mixer';
-import { EditProject, TimelineMapper } from '../../shared/edit-project';
+import {
+  EditProject,
+  getProjectTiming,
+  ProjectTiming,
+  TimelineMapper,
+} from '../../shared/edit-project';
+
+export { getProjectTiming };
+export type { ProjectTiming };
 
 export interface UseTimelinePlaybackResult {
   outputTimeMs: number;
@@ -8,6 +16,7 @@ export interface UseTimelinePlaybackResult {
   isPlaying: boolean;
   setIsPlaying: React.Dispatch<React.SetStateAction<boolean>>;
   totalOutputMs: number;
+  timing: ProjectTiming;
   seekOutput: (outMs: number) => void;
   flushPendingSeek: () => void;
   resetPlayback: () => void;
@@ -29,10 +38,8 @@ export function useTimelinePlayback(
     [project]
   );
 
-  const totalOutputMs = useMemo(
-    () => (timelineMapper ? timelineMapper.getTotalOutputDurationMs() : 0),
-    [timelineMapper]
-  );
+  const timing = useMemo(() => getProjectTiming(project), [project]);
+  const totalOutputMs = timing.totalMs;
 
   useEffect(() => {
     const mixer = new AudioTrackMixer();
@@ -47,11 +54,15 @@ export function useTimelinePlayback(
     const mixer = audioMixerRef.current;
     if (!mixer) return;
     if (isPlaying && project?.audioClips?.length) {
-      mixer.startPlayback(project.audioClips, outputTimeMs).catch(() => {});
+      const shiftedClips =
+        timing.introMs > 0
+          ? project.audioClips.map((c) => ({ ...c, startMs: c.startMs + timing.introMs }))
+          : project.audioClips;
+      mixer.startPlayback(shiftedClips, outputTimeMs).catch(() => {});
     } else {
       mixer.stopAll();
     }
-  }, [isPlaying, project?.audioClips]);
+  }, [isPlaying, project?.audioClips, timing.introMs]);
 
   // Serialized non-blocking seek scheduler: never interrupts an in-flight decode
   const scheduleVideoSeek = useCallback(
@@ -82,15 +93,21 @@ export function useTimelinePlayback(
   const seekOutput = useCallback(
     (outMs: number) => {
       if (!timelineMapper) return;
-      const total = timelineMapper.getTotalOutputDurationMs();
-      const clamped = Math.min(total, Math.max(0, outMs));
+      const clamped = Math.min(timing.totalMs, Math.max(0, outMs));
       setOutputTimeMs(clamped);
-      const mapped = timelineMapper.outputToSource(clamped);
-      if (mapped) {
-        scheduleVideoSeek(mapped.sourceMs / 1000);
+      if (clamped >= timing.introMs && clamped < timing.introMs + timing.mainMs) {
+        const mapped = timelineMapper.outputToSource(clamped - timing.introMs);
+        if (mapped) {
+          scheduleVideoSeek(mapped.sourceMs / 1000);
+        }
+      } else if (clamped < timing.introMs) {
+        const mapped = timelineMapper.outputToSource(0);
+        if (mapped) {
+          scheduleVideoSeek(mapped.sourceMs / 1000);
+        }
       }
     },
-    [timelineMapper, scheduleVideoSeek]
+    [timelineMapper, timing, scheduleVideoSeek]
   );
 
   const resetPlayback = useCallback(() => {
@@ -99,43 +116,55 @@ export function useTimelinePlayback(
     pendingSeekSecRef.current = null;
   }, []);
 
-  // Playback loop synchronized with TimelineMapper
+  // Playback loop synchronized with Intro -> Main (TimelineMapper) -> Outro
   useEffect(() => {
     if (!isPlaying || !project || !videoRef.current) return;
     const video = videoRef.current;
     const mapper = new TimelineMapper(project.clips);
-    const totalOut = mapper.getTotalOutputDurationMs();
+    const { introMs, mainMs, totalMs } = getProjectTiming(project);
     let lastPerf = performance.now();
     let currentOut = outputTimeMs;
+    if (currentOut >= totalMs) currentOut = 0;
 
-    const mappedInit = mapper.outputToSource(currentOut);
-    if (mappedInit) {
-      video.playbackRate = mappedInit.clip.speed;
-      video.currentTime = mappedInit.sourceMs / 1000;
+    const syncVideoAtMainTime = (mainOutMs: number) => {
+      const mapped = mapper.outputToSource(mainOutMs);
+      if (!mapped) return;
+      if (Math.abs(video.playbackRate - mapped.clip.speed) > 0.05) {
+        video.playbackRate = mapped.clip.speed;
+      }
+      const expectedSec = mapped.sourceMs / 1000;
+      if (video.paused) {
+        video.currentTime = expectedSec;
+        video.play().catch(() => {});
+      } else if (Math.abs(video.currentTime - expectedSec) > 0.14) {
+        video.currentTime = expectedSec;
+      }
+    };
+
+    if (currentOut < introMs || currentOut >= introMs + mainMs) {
+      video.pause();
+    } else {
+      syncVideoAtMainTime(currentOut - introMs);
     }
-    video.play().catch(() => {});
 
     const tick = (now: number) => {
       const dt = Math.min(100, now - lastPerf);
       lastPerf = now;
       currentOut += dt;
 
-      if (currentOut >= totalOut) {
+      if (currentOut >= totalMs) {
         setOutputTimeMs(0);
         setIsPlaying(false);
         video.pause();
         return;
       }
 
-      const mapped = mapper.outputToSource(currentOut);
-      if (mapped) {
-        if (Math.abs(video.playbackRate - mapped.clip.speed) > 0.05) {
-          video.playbackRate = mapped.clip.speed;
-        }
-        const expectedSec = mapped.sourceMs / 1000;
-        if (Math.abs(video.currentTime - expectedSec) > 0.14) {
-          video.currentTime = expectedSec;
-        }
+      if (currentOut < introMs) {
+        if (!video.paused) video.pause();
+      } else if (currentOut < introMs + mainMs) {
+        syncVideoAtMainTime(currentOut - introMs);
+      } else {
+        if (!video.paused) video.pause();
       }
 
       setOutputTimeMs(currentOut);
@@ -155,6 +184,7 @@ export function useTimelinePlayback(
     isPlaying,
     setIsPlaying,
     totalOutputMs,
+    timing,
     seekOutput,
     flushPendingSeek,
     resetPlayback,

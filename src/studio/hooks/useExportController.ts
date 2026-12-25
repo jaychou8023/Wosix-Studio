@@ -79,17 +79,21 @@ export function useExportController(params: {
 
       const engineTag = engine === 'webcodecs' ? 'WebCodecs 硬编' : '顺播模式';
       const audioTag = hasAudio ? ' · 含音轨' : '';
+      const hasBrowserPreview = (project.audioClips ?? []).some((c) => c.browserPreview);
+      const previewNote = hasBrowserPreview
+        ? '（浏览器原生预览语音未混入成片）'
+        : '';
 
       if (autoWipeRawAfterExport) {
         await deleteRecordingSession(activeSession.id);
         await onSessionWiped();
         flashStatus(
-          `成片已导出（${engineTag}${audioTag} · ${elapsedSec}s · ${formatBytes(blob.size)}），未打码原片已自动擦除`,
+          `成片已导出（${engineTag}${audioTag} · ${elapsedSec}s · ${formatBytes(blob.size)}）${previewNote}，未打码原片已自动擦除`,
           5500
         );
       } else {
         flashStatus(
-          `成片已导出（${engineTag}${audioTag} · ${elapsedSec}s · ${formatBytes(blob.size)}）`,
+          `成片已导出（${engineTag}${audioTag} · ${elapsedSec}s · ${formatBytes(blob.size)}）${previewNote}`,
           5000
         );
       }

@@ -142,6 +142,18 @@ export interface AnnotationItem {
   label?: string;
 }
 
+export type TtsProvider = 'openai' | 'edge' | 'browser' | 'indextts2';
+export type TtsResponseFormat = 'mp3' | 'wav' | 'opus';
+
+export interface TtsProviderProfile {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  defaultVoice: string;
+  speed?: number;
+  responseFormat?: TtsResponseFormat;
+}
+
 export interface AudioClip {
   id: string;
   startMs: number; // output timeline ms
@@ -153,21 +165,166 @@ export interface AudioClip {
   peaks?: number[]; // normalized waveform bars (0 ~ 1)
   linkedCaptionId?: string;
   aiGenerated?: boolean;
+  provider?: TtsProvider;
+  /** True for Web Speech API clips that preview live but are not muxed into exported video files */
+  browserPreview?: boolean;
 }
 
 export interface TtsConfig {
+  provider?: TtsProvider;
   baseUrl: string;
   apiKey: string;
   model: string;
   defaultVoice: string;
+  speed?: number;
+  responseFormat?: TtsResponseFormat;
+  profiles?: Partial<Record<TtsProvider, TtsProviderProfile>>;
 }
 
 export const DEFAULT_TTS_CONFIG: TtsConfig = {
+  provider: 'indextts2',
   baseUrl: 'http://192.168.31.240:9000',
   apiKey: '',
   model: 'indextts2',
   defaultVoice: 'voice_01',
+  speed: 1.0,
+  responseFormat: 'wav',
 };
+
+export type BackgroundType = 'gradient' | 'wallpaper' | 'custom-image';
+
+export interface BackgroundStyle {
+  type: BackgroundType;
+  wallpaperId?: string;        // 'obsidian-silk' | 'aurora-glass' | ...
+  customImageKey?: string;     // IndexedDB brandAssets key
+  blurPx: number;              // 0 ~ 32
+  dimOpacity: number;          // 0 ~ 0.65
+}
+
+export interface WindowChromeStyle {
+  enabled: boolean;
+  theme: 'dark' | 'light';
+  showTrafficLights: boolean;
+  showAddressBar: boolean;
+  urlText?: string;            // empty falls back to recording session domain
+  borderOpacity: number;       // 0 ~ 0.6
+}
+
+export interface ShadowStyle {
+  enabled: boolean;
+  blur: number;                // 0 ~ 120
+  offsetY: number;             // 0 ~ 64
+  opacity: number;             // 0 ~ 0.85
+  spread: number;              // 0 ~ 24
+}
+
+export interface IntroCardStyle {
+  enabled: boolean;
+  durationMs: number;          // 1200 ~ 5000, default 2200
+  badgeText?: string;          // e.g. "PRODUCT DEMO"
+  title: string;
+  subtitle?: string;
+  showLogo: boolean;
+  customLogoKey?: string;      // IndexedDB key, empty uses built-in Wosix vector mark
+  chapterLabel?: string;       // e.g. "CHAPTER 01 · OVERVIEW"
+}
+
+export interface OutroCardStyle {
+  enabled: boolean;
+  durationMs: number;          // 1500 ~ 6000, default 2800
+  title: string;
+  subtitle?: string;
+  showLogo: boolean;
+  customLogoKey?: string;
+  ctaUrl?: string;             // e.g. "wosix.studio"
+  ctaLabel?: string;           // e.g. "扫码了解更多"
+  qrMode: 'none' | 'auto-url' | 'custom-image';
+  customQrKey?: string;        // IndexedDB key
+}
+
+export function createDefaultBackgroundStyle(): BackgroundStyle {
+  return {
+    type: 'gradient',
+    wallpaperId: 'obsidian-silk',
+    blurPx: 0,
+    dimOpacity: 0,
+  };
+}
+
+export function createDefaultWindowChromeStyle(): WindowChromeStyle {
+  return {
+    enabled: false,
+    theme: 'dark',
+    showTrafficLights: true,
+    showAddressBar: true,
+    urlText: '',
+    borderOpacity: 0.25,
+  };
+}
+
+export function createDefaultShadowStyle(): ShadowStyle {
+  return {
+    enabled: true,
+    blur: 40,
+    offsetY: 16,
+    opacity: 0.55,
+    spread: 0,
+  };
+}
+
+export function createDefaultIntroCardStyle(): IntroCardStyle {
+  return {
+    enabled: false,
+    durationMs: 2200,
+    badgeText: 'PRODUCT DEMO',
+    title: 'Wosix Studio 产品演示',
+    subtitle: '高清丝滑聚焦 · 一键成片包装',
+    showLogo: true,
+    chapterLabel: 'CHAPTER 01 · OVERVIEW',
+  };
+}
+
+export function createDefaultOutroCardStyle(): OutroCardStyle {
+  return {
+    enabled: false,
+    durationMs: 2800,
+    title: '立即体验 Wosix Studio',
+    subtitle: '感谢观看 · 欢迎扫码或访问官网了解更多',
+    showLogo: true,
+    ctaUrl: 'github.com/jaychou8023/Wosix-Studio',
+    ctaLabel: '扫码了解更多',
+    qrMode: 'auto-url',
+  };
+}
+
+export interface ProjectTiming {
+  introMs: number;
+  mainMs: number;
+  outroMs: number;
+  totalMs: number;
+}
+
+export function getProjectTiming(project: EditProject | null | undefined): ProjectTiming {
+  if (!project) {
+    return { introMs: 0, mainMs: 0, outroMs: 0, totalMs: 0 };
+  }
+  const mapper = new TimelineMapper(project.clips);
+  const mainMs = mapper.getTotalOutputDurationMs();
+  const intro = project.style.introCard;
+  const outro = project.style.outroCard;
+  const introMs = intro?.enabled
+    ? Math.min(5000, Math.max(1200, Math.round(intro.durationMs || 2200)))
+    : 0;
+  const outroMs = outro?.enabled
+    ? Math.min(6000, Math.max(1500, Math.round(outro.durationMs || 2800)))
+    : 0;
+  return {
+    introMs,
+    mainMs,
+    outroMs,
+    totalMs: introMs + mainMs + outroMs,
+  };
+}
 
 export interface CanvasStyle {
   aspectRatio: AspectRatioPreset;
@@ -181,6 +338,12 @@ export interface CanvasStyle {
   showFocusRing: boolean;
   watermarkText?: string;
   camera3d?: Camera3DStyle;
+  background?: BackgroundStyle;
+  windowChrome?: WindowChromeStyle;
+  shadow?: ShadowStyle;
+  introCard?: IntroCardStyle;
+  outroCard?: OutroCardStyle;
+  activePresetId?: string;
 }
 
 export interface EditProject {

@@ -109,6 +109,7 @@ export const StudioApp: React.FC = () => {
     isPlaying,
     setIsPlaying,
     totalOutputMs,
+    timing,
     seekOutput,
     flushPendingSeek,
     resetPlayback,
@@ -317,14 +318,19 @@ export const StudioApp: React.FC = () => {
 
   const handleSplitAtPlayhead = useCallback(() => {
     if (!project) return;
+    const mainOutputMs = outputTimeMs - timing.introMs;
+    if (mainOutputMs <= 0 || mainOutputMs >= timing.mainMs) {
+      flashStatus('请将播放头移至主视频片段内再切断');
+      return;
+    }
     commitProject(
       (prev) => ({
         ...prev,
-        clips: splitClipAtOutputTime(prev.clips, outputTimeMs),
+        clips: splitClipAtOutputTime(prev.clips, mainOutputMs),
       }),
       '在播放头切断片段'
     );
-  }, [project, outputTimeMs, commitProject]);
+  }, [project, outputTimeMs, timing.introMs, timing.mainMs, commitProject, flashStatus]);
 
   const handleDeleteSelected = useCallback(() => {
     if (!selection || !project) return;
@@ -446,7 +452,8 @@ export const StudioApp: React.FC = () => {
   const addZoomAtPlayhead = useCallback(() => {
     if (!project) return;
     const mapper = new TimelineMapper(project.clips);
-    const srcMs = mapper.outputToSource(outputTimeMs)?.sourceMs ?? 0;
+    const mainMs = Math.max(0, Math.min(timing.mainMs, outputTimeMs - timing.introMs));
+    const srcMs = mapper.outputToSource(mainMs)?.sourceMs ?? 0;
     const id = `zoom_${Date.now().toString(36)}`;
     commitProject(
       (prev) => ({
@@ -468,12 +475,13 @@ export const StudioApp: React.FC = () => {
       '添加镜头聚焦'
     );
     setSelection({ kind: 'zoom', id });
-  }, [project, outputTimeMs, commitProject]);
+  }, [project, outputTimeMs, timing.introMs, timing.mainMs, commitProject]);
 
   const addCaptionAtPlayhead = useCallback(() => {
     if (!project) return;
     const mapper = new TimelineMapper(project.clips);
-    const srcMs = mapper.outputToSource(outputTimeMs)?.sourceMs ?? 0;
+    const mainMs = Math.max(0, Math.min(timing.mainMs, outputTimeMs - timing.introMs));
+    const srcMs = mapper.outputToSource(mainMs)?.sourceMs ?? 0;
     const id = `cap_${Date.now().toString(36)}`;
     commitProject(
       (prev) => ({
@@ -493,7 +501,7 @@ export const StudioApp: React.FC = () => {
       '添加步骤字幕'
     );
     setSelection({ kind: 'caption', id });
-  }, [project, outputTimeMs, commitProject]);
+  }, [project, outputTimeMs, timing.introMs, timing.mainMs, commitProject]);
 
   return (
     <div className="studio-root">
@@ -539,7 +547,7 @@ export const StudioApp: React.FC = () => {
               fontWeight: 600,
             }}
           >
-            v2.1.0
+            v2.2.0
           </span>
           <a
             href="https://github.com/jaychou8023/Wosix-Studio"
@@ -916,14 +924,16 @@ export const StudioApp: React.FC = () => {
             setSelection(sel);
             if (typeof sourceMs === 'number' && project) {
               const out = new TimelineMapper(project.clips).sourceToOutput(sourceMs);
-              if (out !== null) seekOutput(out);
+              if (out !== null) seekOutput(timing.introMs + out);
             }
           }}
-          currentOutputMs={outputTimeMs}
+          currentOutputMs={Math.max(0, outputTimeMs - timing.introMs)}
           onUpdateAudioClips={(nextClips, label) => {
             commitProject((prev) => ({ ...prev, audioClips: nextClips }), label);
           }}
-          onSeekOutput={seekOutput}
+          onSeekOutput={(ms) => seekOutput(timing.introMs + ms)}
+          onUpdateProject={commitProject}
+          onClearSelection={() => setSelection(null)}
           onNotify={flashStatus}
         />
 
@@ -942,7 +952,8 @@ export const StudioApp: React.FC = () => {
               onTogglePlay={() => setIsPlaying((p) => !p)}
               onRefocusPoint={(nx, ny) => {
                 const mapper = new TimelineMapper(project.clips);
-                const srcMs = mapper.outputToSource(outputTimeMs)?.sourceMs ?? 0;
+                const mainMs = Math.max(0, Math.min(timing.mainMs, outputTimeMs - timing.introMs));
+                const srcMs = mapper.outputToSource(mainMs)?.sourceMs ?? 0;
                 if (selection?.kind === 'zoom') {
                   commitProject(
                     (prev) => ({
@@ -1000,7 +1011,8 @@ export const StudioApp: React.FC = () => {
               }}
               onCreateAnnotationRect={(type, rect) => {
                 const mapper = new TimelineMapper(project.clips);
-                const srcMs = mapper.outputToSource(outputTimeMs)?.sourceMs ?? 0;
+                const mainMs = Math.max(0, Math.min(timing.mainMs, outputTimeMs - timing.introMs));
+                const srcMs = mapper.outputToSource(mainMs)?.sourceMs ?? 0;
                 const id = `ann_${Date.now().toString(36)}`;
                 commitProject(
                   (prev) => ({
@@ -1095,6 +1107,10 @@ export const StudioApp: React.FC = () => {
           onIgnoreIdleSpan={(id) =>
             setPendingIdleSpans((prev) => prev.filter((s) => s.id !== id))
           }
+          onFocusPackaging={() => {
+            setSelection(null);
+            setRailTab('style');
+          }}
         />
       )}
 

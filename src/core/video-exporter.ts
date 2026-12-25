@@ -1,7 +1,14 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
-import { EditProject, TimelineMapper, VideoClip } from '../shared/edit-project';
+import {
+  EditProject,
+  getProjectTiming,
+  TimelineMapper,
+  VideoClip,
+} from '../shared/edit-project';
 import { GifExportOptions, RecordingSessionRecord } from '../shared/types';
+import { ensureProjectAssetsLoaded } from './asset-cache';
 import { createExportAudioTrack } from './audio-mixer';
+import { renderIntroCard, renderOutroCard } from './card-renderer';
 import { renderProjectFrame, resolveCanvasDimensions } from './project-renderer';
 import { getAudioBlob } from './storage';
 
@@ -141,8 +148,8 @@ async function resolveSupportedAacConfig(
 
 /**
  * Renders a deterministic, frame-accurate stereo AudioBuffer combining:
- * 1) Source video audio (if present), sliced & rate-adjusted according to project.clips
- * 2) TTS / Voiceover audioClips positioned at their exact output timeline startMs
+ * 1) Source video audio (if present), sliced & rate-adjusted according to project.clips, offset by introMs
+ * 2) TTS / Voiceover audioClips positioned at introMs + clip.startMs
  */
 async function renderSyncedAudioBuffer(
   session: RecordingSessionRecord,
@@ -151,11 +158,11 @@ async function renderSyncedAudioBuffer(
 ): Promise<AudioBuffer | null> {
   if (typeof OfflineAudioContext === 'undefined') return null;
 
-  const mapper = new TimelineMapper(project.clips);
-  const totalOutSec = mapper.getTotalOutputDurationMs() / 1000;
+  const timing = getProjectTiming(project);
+  const totalOutSec = timing.totalMs / 1000;
+  const introSec = timing.introMs / 1000;
   if (totalOutSec <= 0.02) return null;
 
-  // Use a temporary decoding context
   const decodeCtx = new OfflineAudioContext(2, 1, sampleRate);
 
   // 1) Attempt to decode source video audio (many screen recordings are silent; ignore decode errors)
@@ -177,6 +184,7 @@ async function renderSyncedAudioBuffer(
   }> = [];
 
   for (const clip of project.audioClips ?? []) {
+    if (clip.browserPreview || !clip.audioBlobKey) continue;
     try {
       const blob = await getAudioBlob(clip.audioBlobKey);
       if (!blob) continue;
@@ -184,7 +192,7 @@ async function renderSyncedAudioBuffer(
       const decoded = await decodeCtx.decodeAudioData(arr);
       decodedClips.push({
         buffer: decoded,
-        startSec: Math.max(0, clip.startMs / 1000),
+        startSec: introSec + Math.max(0, clip.startMs / 1000),
         volume: Math.min(2, Math.max(0, clip.volume ?? 1)),
       });
     } catch {
@@ -199,9 +207,9 @@ async function renderSyncedAudioBuffer(
   const totalFrames = Math.max(1, Math.ceil(totalOutSec * sampleRate));
   const offline = new OfflineAudioContext(2, totalFrames, sampleRate);
 
-  // Schedule source audio segments aligned 1:1 with cut/speed-adjusted video clips
+  // Schedule source audio segments aligned 1:1 with cut/speed-adjusted video clips after intro card
   if (sourceAudio) {
-    let outCursorSec = 0;
+    let outCursorSec = introSec;
     for (const clip of project.clips) {
       const srcStartSec = Math.max(0, clip.sourceStartMs / 1000);
       const srcEndSec = Math.min(sourceAudio.duration, clip.sourceEndMs / 1000);
@@ -212,7 +220,6 @@ async function renderSyncedAudioBuffer(
         srcNode.buffer = sourceAudio;
         srcNode.playbackRate.value = clip.speed;
         const gain = offline.createGain();
-        // Slight ducking when voiceover clips exist
         gain.gain.value = decodedClips.length > 0 ? 0.35 : 1.0;
         srcNode.connect(gain);
         gain.connect(offline.destination);
@@ -222,7 +229,7 @@ async function renderSyncedAudioBuffer(
     }
   }
 
-  // Schedule voiceover clips at exact output timestamps
+  // Schedule voiceover clips at exact output timestamps (offset by introSec)
   for (const item of decodedClips) {
     if (item.startSec >= totalOutSec) continue;
     const srcNode = offline.createBufferSource();
@@ -325,7 +332,7 @@ function waitNextVideoFrame(video: HTMLVideoElement): Promise<number> {
 }
 
 /**
- * High-speed WebCodecs hardware-accelerated MP4 exporter with deterministic A/V sync.
+ * High-speed WebCodecs hardware-accelerated MP4 exporter with Intro Card + Main + Outro Card & deterministic A/V sync.
  */
 async function exportWithWebCodecs(params: {
   video: HTMLVideoElement;
@@ -352,8 +359,8 @@ async function exportWithWebCodecs(params: {
     audioConfig,
     onProgress,
   } = params;
-  const mapper = new TimelineMapper(project.clips);
-  const totalOutMs = mapper.getTotalOutputDurationMs();
+  const timing = getProjectTiming(project);
+  const totalOutMs = Math.max(1, timing.totalMs);
   const srcW = video.videoWidth || session.width || 1280;
   const srcH = video.videoHeight || session.height || 720;
 
@@ -397,20 +404,10 @@ async function exportWithWebCodecs(params: {
   const keyFrameInterval = Math.max(15, fps * 2);
   let frameIndex = 0;
   let emittedOutMs = 0;
+  const videoProgressCap = includeAudio ? 88 : 96;
 
-  const encodeCurrentCanvasFrame = async (sourceMs: number) => {
+  const pushCanvasFrame = async () => {
     if (encodeError) throw encodeError;
-    renderProjectFrame(
-      ctx,
-      video,
-      srcW,
-      srcH,
-      project,
-      sourceMs,
-      session.events,
-      session.cursorTrack ?? []
-    );
-
     const frame = new VideoFrame(canvas, {
       timestamp: frameIndex * frameDurationUs,
       duration: frameDurationUs,
@@ -433,8 +430,34 @@ async function exportWithWebCodecs(params: {
     }
   };
 
-  const videoProgressCap = includeAudio ? 88 : 96;
+  const encodeCurrentVideoFrame = async (sourceMs: number) => {
+    if (encodeError) throw encodeError;
+    renderProjectFrame(
+      ctx,
+      video,
+      srcW,
+      srcH,
+      project,
+      sourceMs,
+      session.events,
+      session.cursorTrack ?? [],
+      session.url
+    );
+    await pushCanvasFrame();
+  };
 
+  // Phase 1: Intro Title Card
+  if (timing.introMs > 0) {
+    for (let t = 0; t < timing.introMs; t += frameStepOutMs) {
+      renderIntroCard(ctx, width, height, project, t);
+      await pushCanvasFrame();
+      if (onProgress) {
+        onProgress(Math.min(videoProgressCap, Math.round((emittedOutMs / totalOutMs) * videoProgressCap)));
+      }
+    }
+  }
+
+  // Phase 2: Main Video Clips
   for (const clip of project.clips) {
     const clipSrcDuration = Math.max(0, clip.sourceEndMs - clip.sourceStartMs);
     if (clipSrcDuration < 20) continue;
@@ -445,7 +468,7 @@ async function exportWithWebCodecs(params: {
     video.pause();
     await seekVideo(video, clip.sourceStartMs / 1000);
 
-    await encodeCurrentCanvasFrame(nextTargetSrcMs);
+    await encodeCurrentVideoFrame(nextTargetSrcMs);
     nextTargetSrcMs += srcStepMs;
 
     const decodeRate = Math.min(4.0, Math.max(2.0, clip.speed * 2.5));
@@ -477,16 +500,13 @@ async function exportWithWebCodecs(params: {
         }
 
         while (nextTargetSrcMs < clip.sourceEndMs && mediaMs + srcStepMs * 0.35 >= nextTargetSrcMs) {
-          await encodeCurrentCanvasFrame(nextTargetSrcMs);
+          await encodeCurrentVideoFrame(nextTargetSrcMs);
           nextTargetSrcMs += srcStepMs;
         }
 
         if (onProgress) {
           onProgress(
-            Math.min(
-              videoProgressCap,
-              Math.round((emittedOutMs / Math.max(1, totalOutMs)) * videoProgressCap)
-            )
+            Math.min(videoProgressCap, Math.round((emittedOutMs / totalOutMs) * videoProgressCap))
           );
         }
 
@@ -498,8 +518,19 @@ async function exportWithWebCodecs(params: {
     }
 
     while (nextTargetSrcMs < clip.sourceEndMs) {
-      await encodeCurrentCanvasFrame(nextTargetSrcMs);
+      await encodeCurrentVideoFrame(nextTargetSrcMs);
       nextTargetSrcMs += srcStepMs;
+    }
+  }
+
+  // Phase 3: Outro CTA Card
+  if (timing.outroMs > 0) {
+    for (let t = 0; t < timing.outroMs; t += frameStepOutMs) {
+      renderOutroCard(ctx, width, height, project, t);
+      await pushCanvasFrame();
+      if (onProgress) {
+        onProgress(Math.min(videoProgressCap, Math.round((emittedOutMs / totalOutMs) * videoProgressCap)));
+      }
     }
   }
 
@@ -525,7 +556,7 @@ async function exportWithWebCodecs(params: {
 }
 
 /**
- * Fallback MediaRecorder exporter using continuous clip playback (1 seek per clip).
+ * Fallback MediaRecorder exporter using continuous clip playback (Intro -> Main -> Outro).
  */
 async function exportWithMediaRecorder(params: {
   video: HTMLVideoElement;
@@ -539,8 +570,8 @@ async function exportWithMediaRecorder(params: {
   onProgress?: (percent: number) => void;
 }): Promise<{ blob: Blob; mimeType: string; engine: 'mediarecorder'; hasAudio: boolean }> {
   const { video, session, project, fps, width, height, bitrate, format, onProgress } = params;
-  const mapper = new TimelineMapper(project.clips);
-  const totalOutMs = mapper.getTotalOutputDurationMs();
+  const timing = getProjectTiming(project);
+  const totalOutMs = Math.max(1, timing.totalMs);
   const srcW = video.videoWidth || session.width || 1280;
   const srcH = video.videoHeight || session.height || 720;
 
@@ -549,7 +580,7 @@ async function exportWithMediaRecorder(params: {
   canvas.height = height;
   const ctx = canvas.getContext('2d', { alpha: false })!;
 
-  const audioSetup = await createExportAudioTrack(project.audioClips ?? []);
+  const audioSetup = await createExportAudioTrack(project.audioClips ?? [], timing.introMs);
   const hasAudio = Boolean(audioSetup.audioTrack);
   const mimeType = pickExportMimeType(format, hasAudio);
   const stream = canvas.captureStream(fps);
@@ -574,6 +605,29 @@ async function exportWithMediaRecorder(params: {
 
   try {
     let accumulatedOutMs = 0;
+
+    // Phase 1: Intro Card
+    if (timing.introMs > 0) {
+      const startPerf = performance.now();
+      await new Promise<void>((resolve) => {
+        const step = () => {
+          const elapsed = performance.now() - startPerf;
+          renderIntroCard(ctx, width, height, project, Math.min(timing.introMs, elapsed));
+          if (onProgress) {
+            onProgress(Math.min(99, Math.round(((accumulatedOutMs + elapsed) / totalOutMs) * 99)));
+          }
+          if (elapsed >= timing.introMs) {
+            resolve();
+            return;
+          }
+          requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      });
+      accumulatedOutMs += timing.introMs;
+    }
+
+    // Phase 2: Main Video Clips
     for (const clip of project.clips as VideoClip[]) {
       const clipOutMs = (clip.sourceEndMs - clip.sourceStartMs) / clip.speed;
       if (clipOutMs < 20) continue;
@@ -597,11 +651,12 @@ async function exportWithMediaRecorder(params: {
             project,
             srcMs,
             session.events,
-            session.cursorTrack ?? []
+            session.cursorTrack ?? [],
+            session.url
           );
           if (onProgress) {
             onProgress(
-              Math.min(99, Math.round(((accumulatedOutMs + elapsed) / Math.max(1, totalOutMs)) * 99))
+              Math.min(99, Math.round(((accumulatedOutMs + elapsed) / totalOutMs) * 99))
             );
           }
           if (elapsed >= clipOutMs || video.ended) {
@@ -617,6 +672,26 @@ async function exportWithMediaRecorder(params: {
       accumulatedOutMs += clipOutMs;
     }
 
+    // Phase 3: Outro Card
+    if (timing.outroMs > 0) {
+      const startPerf = performance.now();
+      await new Promise<void>((resolve) => {
+        const step = () => {
+          const elapsed = performance.now() - startPerf;
+          renderOutroCard(ctx, width, height, project, Math.min(timing.outroMs, elapsed));
+          if (onProgress) {
+            onProgress(Math.min(99, Math.round(((accumulatedOutMs + elapsed) / totalOutMs) * 99)));
+          }
+          if (elapsed >= timing.outroMs) {
+            resolve();
+            return;
+          }
+          requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      });
+    }
+
     recorder.stop();
     const blob = await stopPromise;
     if (onProgress) onProgress(100);
@@ -627,9 +702,7 @@ async function exportWithMediaRecorder(params: {
 }
 
 /**
- * Deterministic high-speed video export of an EditProject (clips, speed, zooms, blur masks, captions, audio, style).
- * Automatically uses WebCodecs H.264 + AAC + mp4-muxer with dynamic level negotiation & hardware->software fallback,
- * falling back seamlessly to MediaRecorder if WebCodecs is unsupported.
+ * Deterministic high-speed video export of an EditProject (intro, clips, speed, zooms, blur masks, captions, audio, outro, style).
  */
 export async function exportProjectToVideo(params: {
   video: HTMLVideoElement;
@@ -641,11 +714,13 @@ export async function exportProjectToVideo(params: {
   onProgress?: (percent: number) => void;
 }): Promise<{ blob: Blob; mimeType: string; engine: 'webcodecs' | 'mediarecorder'; hasAudio: boolean }> {
   const { video, session, project, fps = 30, maxWidth = 1920, format = 'auto', onProgress } = params;
-  const mapper = new TimelineMapper(project.clips);
-  const totalOutMs = mapper.getTotalOutputDurationMs();
-  if (totalOutMs <= 0) {
+  const timing = getProjectTiming(project);
+  if (timing.totalMs <= 0) {
     throw new Error('No clips available to export');
   }
+
+  // Ensure wallpapers, custom background, logo, and custom QR are decoded before first frame
+  await ensureProjectAssetsLoaded(project);
 
   const rawDims = resolveCanvasDimensions(
     project.style.aspectRatio,
@@ -653,7 +728,6 @@ export async function exportProjectToVideo(params: {
     video.videoHeight || session.height || 720,
     maxWidth
   );
-  // H.264 encoders strictly require even width & height
   const width = makeEven(rawDims.width);
   const height = makeEven(rawDims.height);
   const bitrate = Math.round((session.config.bitrateMbps || 8) * 1_000_000);
@@ -667,7 +741,6 @@ export async function exportProjectToVideo(params: {
     if (format !== 'webm') {
       const avcConfig = await resolveSupportedAvcConfig(width, height, fps, bitrate);
       if (avcConfig) {
-        // Prepare synchronized stereo audio buffer (source audio + voiceover clips)
         let audioBuffer: AudioBuffer | null = null;
         let audioConfig: AudioEncoderConfig | null = null;
         try {
@@ -727,7 +800,7 @@ export async function exportProjectToVideo(params: {
 }
 
 /**
- * Exports the edited EditProject (including trims, zooms, blur masks, captions) as a palette-optimized GIF.
+ * Exports the edited EditProject (including intro/outro, trims, zooms, blur masks, captions) as a palette-optimized GIF.
  */
 export async function exportProjectToGif(params: {
   video: HTMLVideoElement;
@@ -738,10 +811,13 @@ export async function exportProjectToGif(params: {
 }): Promise<Blob> {
   const { video, session, project, options, onProgress } = params;
   const mapper = new TimelineMapper(project.clips);
-  const totalOutMs = mapper.getTotalOutputDurationMs();
+  const timing = getProjectTiming(project);
+  const totalOutMs = timing.totalMs;
   if (totalOutMs <= 0) {
     throw new Error('No clips available for GIF export');
   }
+
+  await ensureProjectAssetsLoaded(project);
 
   const timestampsOut: number[] = [];
   const delays: number[] = [];
@@ -781,19 +857,28 @@ export async function exportProjectToGif(params: {
 
   video.pause();
   for (let i = 0; i < timestampsOut.length; i++) {
-    const mapped = mapper.outputToSource(timestampsOut[i]);
-    if (!mapped) continue;
-    await seekVideo(video, mapped.sourceMs / 1000);
-    renderProjectFrame(
-      ctx,
-      video,
-      srcW,
-      srcH,
-      project,
-      mapped.sourceMs,
-      session.events,
-      session.cursorTrack ?? []
-    );
+    const outT = timestampsOut[i];
+    if (timing.introMs > 0 && outT < timing.introMs) {
+      renderIntroCard(ctx, canvas.width, canvas.height, project, outT);
+    } else if (timing.outroMs > 0 && outT >= timing.introMs + timing.mainMs) {
+      renderOutroCard(ctx, canvas.width, canvas.height, project, outT - timing.introMs - timing.mainMs);
+    } else {
+      const mapped = mapper.outputToSource(Math.max(0, outT - timing.introMs));
+      if (!mapped) continue;
+      await seekVideo(video, mapped.sourceMs / 1000);
+      renderProjectFrame(
+        ctx,
+        video,
+        srcW,
+        srcH,
+        project,
+        mapped.sourceMs,
+        session.events,
+        session.cursorTrack ?? [],
+        session.url
+      );
+    }
+
     const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
     rawFrames.push({
       rgba: img.data,
