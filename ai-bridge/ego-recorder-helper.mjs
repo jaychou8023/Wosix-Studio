@@ -213,7 +213,25 @@ export async function connectRecorder(page, config = {}) {
     }
   });
 
-  const mode = status?.available && status?.armed ? 'extension' : 'cdp-fallback';
+  const isExtensionReady = Boolean(status?.available && status?.armed);
+  if (!isExtensionReady && !config.allowFallback) {
+    if (!status?.available) {
+      throw new Error(
+        '[Wosix Studio] 未检测到浏览器扩展注入的 window.__EGO_RECORDER__。' +
+          '请确认已加载 Wosix Studio 扩展并刷新目标标签页，然后点击右上角扩展图标「开启 AI 待命」（或按 Alt+Shift+R）。' +
+          '严禁静默降级到 CDP/ffmpeg（降级产物不会写入 Studio「项目媒体」）。' +
+          '仅在用户明确同意不入库时，才可显式传入 { allowFallback: true }。'
+      );
+    }
+    throw new Error(
+      `[Wosix Studio] 检测到扩展，但当前尚未开启 AI 待命（state=${status?.state || 'unknown'}, armed=false）。` +
+        '请先停止操作，提示用户在目标标签页点击扩展图标「开启 AI 待命」（或按 Alt+Shift+R），确认后再继续录制！' +
+        '严禁静默降级到 CDP/ffmpeg（降级产物不会写入 Studio「项目媒体」）。' +
+        '仅在用户明确同意不入库时，才可显式传入 { allowFallback: true }。'
+    );
+  }
+
+  const mode = isExtensionReady ? 'extension' : 'cdp-fallback';
   const session = {
     page,
     mode,

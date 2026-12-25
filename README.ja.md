@@ -1,8 +1,8 @@
 <div align="center">
 
-![Wosix Studio 2.0 Hero Banner](./assets/wosix-promo-hero.png)
+![Wosix Studio 2.2.2 Hero Banner](./assets/wosix-promo-hero.png)
 
-# Wosix Studio 2.0
+# Wosix Studio 2.2.2
 
 [简体中文](./README.md) | [English](./README.en.md) | **日本語** | [한국어](./README.ko.md)
 
@@ -22,13 +22,13 @@
 
 ## 実際の画面プレビュー
 
-![Wosix Studio 2.0 実画面](./assets/wosix-studio-real-ui.jpg)
+![Wosix Studio 2.2.2 実画面](./assets/wosix-studio-real-ui.jpg)
 
 ---
 
 ## 主な機能
 
-![Wosix Studio 2.0 主な機能](./assets/wosix-promo-features.png)
+![Wosix Studio 2.2.2 主な機能](./assets/wosix-promo-features.png)
 
 | モジュール | 特徴 |
 | --- | --- |

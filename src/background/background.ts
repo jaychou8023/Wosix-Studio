@@ -7,19 +7,25 @@ import {
   RecorderState,
   RecorderStatus,
   RecordingConfig,
+  RecordingHealth,
   StopResult,
 } from '../shared/types';
 import { loadRecordingConfig, saveRecordingConfig } from '../core/storage';
 
-const VERSION = '2.0.0';
+const VERSION = '2.2.2';
 const OFFSCREEN_PATH = 'offscreen.html';
 const SW_SESSION_STATE_KEY = 'wosix_sw_state_v1';
 
 interface BackgroundState {
   state: RecorderState;
   armedTabId: number | null;
+  armedWindowId: number | null;
   armedOrigin: string | null;
+  armedTabUrl: string | null;
   activeTabId: number | null;
+  initialUrl: string;
+  visitedUrls: string[];
+  wasBackgrounded: boolean;
   sessionId: string | null;
   lastSessionId: string | null;
   startedAtMs: number;
@@ -33,8 +39,13 @@ interface BackgroundState {
 const bg: BackgroundState = {
   state: 'idle',
   armedTabId: null,
+  armedWindowId: null,
   armedOrigin: null,
+  armedTabUrl: null,
   activeTabId: null,
+  initialUrl: '',
+  visitedUrls: [],
+  wasBackgrounded: false,
   sessionId: null,
   lastSessionId: null,
   startedAtMs: 0,
@@ -44,6 +55,17 @@ const bg: BackgroundState = {
   lastTimeline: [],
   config: { ...DEFAULT_RECORDING_CONFIG },
 };
+
+function trackVisitedUrl(url?: string | null): void {
+  const clean = (url || '').trim();
+  if (!clean) return;
+  bg.armedTabUrl = clean;
+  if (bg.state === 'recording' || bg.state === 'paused') {
+    if (!bg.visitedUrls.includes(clean) && bg.visitedUrls.length < 50) {
+      bg.visitedUrls.push(clean);
+    }
+  }
+}
 
 function safeOrigin(url?: string): string | null {
   if (!url) return null;
@@ -61,7 +83,12 @@ function persistSessionState(): void {
         [SW_SESSION_STATE_KEY]: {
           state: bg.state,
           armedTabId: bg.armedTabId,
+          armedWindowId: bg.armedWindowId,
           armedOrigin: bg.armedOrigin,
+          armedTabUrl: bg.armedTabUrl,
+          initialUrl: bg.initialUrl,
+          visitedUrls: bg.visitedUrls.slice(-50),
+          wasBackgrounded: bg.wasBackgrounded,
           sessionId: bg.sessionId,
           lastSessionId: bg.lastSessionId,
           startedAtMs: bg.startedAtMs,
@@ -118,7 +145,12 @@ const readyPromise: Promise<void> = (async () => {
     if (saved) {
       bg.state = saved.state ?? 'idle';
       bg.armedTabId = saved.armedTabId ?? null;
+      bg.armedWindowId = saved.armedWindowId ?? null;
       bg.armedOrigin = saved.armedOrigin ?? null;
+      bg.armedTabUrl = saved.armedTabUrl ?? null;
+      bg.initialUrl = saved.initialUrl ?? '';
+      bg.visitedUrls = Array.isArray(saved.visitedUrls) ? saved.visitedUrls : [];
+      bg.wasBackgrounded = Boolean(saved.wasBackgrounded);
       bg.sessionId = saved.sessionId ?? null;
       bg.lastSessionId = saved.lastSessionId ?? null;
       bg.startedAtMs = saved.startedAtMs ?? 0;
@@ -182,7 +214,7 @@ function getElapsedMs(): number {
 function buildStatus(senderTabId?: number): RecorderStatus {
   const isDifferentTab =
     senderTabId !== undefined && bg.armedTabId !== null && bg.armedTabId !== senderTabId;
-  const activeTabMatchesArmed =
+  const isArmedTabActive =
     bg.armedTabId === null || bg.activeTabId === null || bg.activeTabId === bg.armedTabId;
   return {
     ok: true,
@@ -191,7 +223,10 @@ function buildStatus(senderTabId?: number): RecorderStatus {
     armed: bg.armedTabId !== null && bg.state !== 'idle' && !isDifferentTab,
     tabId: bg.armedTabId,
     armedOrigin: bg.armedOrigin,
-    activeTabMatchesArmed,
+    armedTabUrl: bg.armedTabUrl,
+    isArmedTabActive,
+    activeTabMatchesArmed: isArmedTabActive,
+    visitedUrls: bg.visitedUrls.slice(-20),
     sessionId: bg.sessionId,
     elapsedMs: getElapsedMs(),
     eventCount: bg.events.length,
@@ -244,9 +279,13 @@ async function sendToOffscreen<T = Record<string, unknown>>(
 async function armTab(tabId: number, autoStart = false): Promise<ActionResult> {
   try {
     let tabOrigin: string | null = null;
+    let tabUrl: string | null = null;
+    let tabWindowId: number | null = null;
     try {
       const tab = await chrome.tabs.get(tabId);
       tabOrigin = safeOrigin(tab.url);
+      tabUrl = tab.url || null;
+      tabWindowId = typeof tab.windowId === 'number' ? tab.windowId : null;
     } catch {
       // ignore
     }
@@ -276,7 +315,9 @@ async function armTab(tabId: number, autoStart = false): Promise<ActionResult> {
     }
 
     bg.armedTabId = tabId;
+    bg.armedWindowId = tabWindowId;
     bg.armedOrigin = tabOrigin;
+    bg.armedTabUrl = tabUrl;
     bg.activeTabId = tabId;
     bg.state = 'armed';
     broadcastState();
@@ -323,10 +364,14 @@ async function startRecording(options?: Partial<RecordingConfig>): Promise<Actio
   let viewportWidth: number | undefined;
   let viewportHeight: number | undefined;
   try {
+    // Ensure the armed tab is active in the foreground so tabCapture compositor keeps streaming frames
+    await chrome.tabs.update(bg.armedTabId, { active: true }).catch(() => {});
     const tab = await chrome.tabs.get(bg.armedTabId);
     tabTitle = tab.title || tabTitle;
     tabUrl = tab.url || tabUrl;
     bg.armedOrigin = safeOrigin(tab.url) ?? bg.armedOrigin;
+    bg.armedTabUrl = tabUrl || bg.armedTabUrl;
+    bg.activeTabId = bg.armedTabId;
     if (tab.width && tab.height && tab.width > 0 && tab.height > 0) {
       viewportWidth = tab.width;
       viewportHeight = tab.height;
@@ -341,6 +386,9 @@ async function startRecording(options?: Partial<RecordingConfig>): Promise<Actio
   bg.pausedAtMs = null;
   bg.pausedTotalMs = 0;
   bg.events = [];
+  bg.initialUrl = tabUrl;
+  bg.visitedUrls = tabUrl ? [tabUrl] : [];
+  bg.wasBackgrounded = false;
 
   const res = await sendToOffscreen<{ ok: boolean; error?: string }>('OFFSCREEN_START_RECORDING', {
     sessionId,
@@ -398,15 +446,35 @@ async function stopRecording(openStudio = false): Promise<StopResult> {
   bg.state = 'processing';
   broadcastState();
 
+  let finalUrl = bg.armedTabUrl || bg.initialUrl;
+  if (bg.armedTabId !== null) {
+    try {
+      const tab = await chrome.tabs.get(bg.armedTabId);
+      if (tab.url) {
+        finalUrl = tab.url;
+        trackVisitedUrl(tab.url);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   const res = await sendToOffscreen<{
     ok: boolean;
     sessionId?: string;
     durationMs?: number;
     mimeType?: string;
     sizeBytes?: number;
+    health?: RecordingHealth;
     error?: string;
   }>('OFFSCREEN_STOP_RECORDING', {
     events: bg.events,
+    metaExtras: {
+      initialUrl: bg.initialUrl,
+      finalUrl,
+      visitedUrls: bg.visitedUrls,
+      wasBackgrounded: bg.wasBackgrounded,
+    },
   });
 
   bg.lastTimeline = [...bg.events];
@@ -429,6 +497,7 @@ async function stopRecording(openStudio = false): Promise<StopResult> {
     mimeType: res?.mimeType,
     sizeBytes: res?.sizeBytes,
     eventCount: bg.lastTimeline.length,
+    health: res?.health,
     error: res?.error,
   };
 }
@@ -531,7 +600,9 @@ function recordAndForwardEvent(rawEvent: InteractionEvent): void {
 }
 
 /**
- * Verifies whether a MAIN-world page API call comes from the authorized armed Tab & same Origin (P0-1).
+ * Verifies whether a MAIN-world page API call comes from the authorized armed Tab.
+ * Option 1A: scope strictly to the user-authorized tabId, allowing same-tab navigations
+ * (including SSO / cross-origin redirects after login) while updating armedOrigin & visitedUrls.
  */
 function verifyPageApiSender(sender: chrome.runtime.MessageSender): {
   authorized: boolean;
@@ -541,19 +612,43 @@ function verifyPageApiSender(sender: chrome.runtime.MessageSender): {
   if (senderTabId === undefined || bg.armedTabId === null || senderTabId !== bg.armedTabId) {
     return { authorized: false, reason: 'PAGE_API_UNAUTHORIZED_TAB' };
   }
-  const senderOrigin = safeOrigin(sender.url || sender.tab?.url);
-  if (bg.armedOrigin && senderOrigin && senderOrigin !== bg.armedOrigin) {
-    return { authorized: false, reason: 'PAGE_API_ORIGIN_MISMATCH' };
+  const senderUrl = sender.url || sender.tab?.url;
+  if (senderUrl) {
+    trackVisitedUrl(senderUrl);
+    const nextOrigin = safeOrigin(senderUrl);
+    if (nextOrigin && nextOrigin !== bg.armedOrigin) {
+      bg.armedOrigin = nextOrigin;
+      persistSessionState();
+    }
   }
   return { authorized: true };
 }
 
-// Multi-tab guard (P1-5): track active tab changes and rescue recording if armed tab closes
-chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+// Multi-tab guard (P1-5): track same-window active tab changes, URL navigations, and rescue recording if armed tab closes
+chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
   await readyPromise;
+  // Ignore tab switches in other Chrome windows so multi-window / multi-Space workflows don't false-positive
+  if (bg.armedWindowId !== null && windowId !== bg.armedWindowId) {
+    return;
+  }
   bg.activeTabId = tabId;
   if (bg.state === 'recording' || bg.state === 'paused') {
+    if (bg.armedTabId !== null && tabId !== bg.armedTabId) {
+      bg.wasBackgrounded = true;
+    }
     broadcastState();
+  }
+});
+
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  await readyPromise;
+  if (bg.armedTabId === null || tabId !== bg.armedTabId) return;
+  const nextUrl = changeInfo.url || tab.url;
+  if (nextUrl && nextUrl !== bg.armedTabUrl) {
+    trackVisitedUrl(nextUrl);
+    const nextOrigin = safeOrigin(nextUrl);
+    if (nextOrigin) bg.armedOrigin = nextOrigin;
+    persistSessionState();
   }
 });
 

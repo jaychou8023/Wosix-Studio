@@ -12,8 +12,10 @@ import {
   TtsConfig,
 } from '../shared/edit-project';
 
+import type { BrandPreset } from '../shared/brand-presets';
+
 const DB_NAME = 'ego-video-db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 const STORE_LEGACY_SESSIONS = 'sessions';
 const STORE_SESSION_META = 'sessionMeta';
@@ -21,9 +23,11 @@ const STORE_SESSION_BLOBS = 'sessionBlobs';
 const STORE_AUDIO_BLOBS = 'audioBlobs';
 const STORE_DRAFT_SESSIONS = 'draftSessions';
 const STORE_RECORDING_CHUNKS = 'recordingChunks';
+const STORE_BRAND_ASSETS = 'brandAssets';
 
 const CONFIG_STORAGE_KEY = 'ego_video_recorder_config_v1';
 const TTS_CONFIG_STORAGE_KEY = 'ego_video_tts_config_v1';
+const CUSTOM_BRAND_PRESETS_KEY = 'ego_video_custom_brand_presets_v1';
 
 interface RecordingChunkRow {
   sessionId: string;
@@ -62,6 +66,9 @@ function openDatabase(): Promise<IDBDatabase> {
           keyPath: ['sessionId', 'seq'],
         });
         chunkStore.createIndex('bySession', 'sessionId', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_BRAND_ASSETS)) {
+        db.createObjectStore(STORE_BRAND_ASSETS, { keyPath: 'key' });
       }
 
       // Migrate legacy monolithic `sessions` rows into split `sessionMeta` + `sessionBlobs`
@@ -238,6 +245,30 @@ export async function updateRecordingSessionTitle(id: string, title: string): Pr
     };
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error('Failed to update title'));
+  });
+  db.close();
+}
+
+/**
+ * Updates only the thumbnail data URL of a recording session without touching videoBlob.
+ */
+export async function updateRecordingSessionThumbnail(
+  id: string,
+  thumbnailDataUrl: string
+): Promise<void> {
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_SESSION_META, 'readwrite');
+    const store = tx.objectStore(STORE_SESSION_META);
+    const req = store.get(id);
+    req.onsuccess = () => {
+      const existing = req.result as RecordingSessionMeta | undefined;
+      if (existing) {
+        store.put({ ...existing, thumbnailDataUrl });
+      }
+    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to update thumbnail'));
   });
   db.close();
 }
@@ -496,12 +527,22 @@ export async function loadTtsConfig(): Promise<TtsConfig> {
     if (typeof chrome !== 'undefined' && chrome.storage?.local) {
       const data = await chrome.storage.local.get(TTS_CONFIG_STORAGE_KEY);
       if (data[TTS_CONFIG_STORAGE_KEY]) {
-        return { ...DEFAULT_TTS_CONFIG, ...data[TTS_CONFIG_STORAGE_KEY] };
+        const stored = data[TTS_CONFIG_STORAGE_KEY] as Partial<TtsConfig>;
+        return {
+          ...DEFAULT_TTS_CONFIG,
+          ...stored,
+          provider: stored.provider ?? 'indextts2',
+        };
       }
     } else if (typeof localStorage !== 'undefined') {
       const raw = localStorage.getItem(TTS_CONFIG_STORAGE_KEY);
       if (raw) {
-        return { ...DEFAULT_TTS_CONFIG, ...JSON.parse(raw) };
+        const stored = JSON.parse(raw) as Partial<TtsConfig>;
+        return {
+          ...DEFAULT_TTS_CONFIG,
+          ...stored,
+          provider: stored.provider ?? 'indextts2',
+        };
       }
     }
   } catch {
@@ -523,4 +564,75 @@ export async function saveTtsConfig(partial: Partial<TtsConfig>): Promise<TtsCon
     // ignore
   }
   return next;
+}
+
+// ---------- Brand Assets (Custom Wallpapers / Logos / QR) & Custom Brand Presets ----------
+
+export async function saveBrandAsset(key: string, blob: Blob): Promise<void> {
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_BRAND_ASSETS, 'readwrite');
+    tx.objectStore(STORE_BRAND_ASSETS).put({ key, blob, updatedAt: Date.now() });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to save brand asset'));
+  });
+  db.close();
+}
+
+export async function getBrandAsset(key: string): Promise<Blob | null> {
+  const db = await openDatabase();
+  const result = await new Promise<Blob | null>((resolve, reject) => {
+    const tx = db.transaction(STORE_BRAND_ASSETS, 'readonly');
+    const req = tx.objectStore(STORE_BRAND_ASSETS).get(key);
+    req.onsuccess = () => {
+      const row = req.result as { key: string; blob: Blob } | undefined;
+      resolve(row?.blob ?? null);
+    };
+    req.onerror = () => reject(req.error ?? new Error('Failed to read brand asset'));
+  });
+  db.close();
+  return result;
+}
+
+export async function deleteBrandAsset(key: string): Promise<void> {
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_BRAND_ASSETS, 'readwrite');
+    tx.objectStore(STORE_BRAND_ASSETS).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to delete brand asset'));
+  });
+  db.close();
+}
+
+export async function loadCustomBrandPresets(): Promise<BrandPreset[]> {
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      const data = await chrome.storage.local.get(CUSTOM_BRAND_PRESETS_KEY);
+      if (Array.isArray(data[CUSTOM_BRAND_PRESETS_KEY])) {
+        return data[CUSTOM_BRAND_PRESETS_KEY] as BrandPreset[];
+      }
+    } else if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(CUSTOM_BRAND_PRESETS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed as BrandPreset[];
+      }
+    }
+  } catch {
+    // fallback
+  }
+  return [];
+}
+
+export async function saveCustomBrandPresets(list: BrandPreset[]): Promise<void> {
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      await chrome.storage.local.set({ [CUSTOM_BRAND_PRESETS_KEY]: list });
+    } else if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(CUSTOM_BRAND_PRESETS_KEY, JSON.stringify(list));
+    }
+  } catch {
+    // ignore
+  }
 }

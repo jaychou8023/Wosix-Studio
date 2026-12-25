@@ -1,14 +1,20 @@
 import { RefObject, useCallback, useEffect, useState } from 'react';
 import { deleteRecordingSession } from '../../core/storage';
-import { exportProjectToGif, exportProjectToVideo } from '../../core/video-exporter';
+import {
+  ExportProgressInfo,
+  exportProjectToGif,
+  exportProjectToVideo,
+} from '../../core/video-exporter';
 import { EditProject } from '../../shared/edit-project';
 import {
   DEFAULT_GIF_OPTIONS,
+  FpsOption,
   GifExportOptions,
   RecordingSessionRecord,
 } from '../../shared/types';
 
 export type ExportMaxWidth = 2560 | 1920 | 1280;
+export type ExportFps = FpsOption;
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -36,7 +42,9 @@ export function useExportController(params: {
 
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
+  const [exportDetail, setExportDetail] = useState<ExportProgressInfo | null>(null);
   const [exportMaxWidth, setExportMaxWidth] = useState<ExportMaxWidth>(1920);
+  const [exportFps, setExportFps] = useState<FpsOption>(30);
   const [autoWipeRawAfterExport, setAutoWipeRawAfterExport] = useState(false);
   const [gifPreviewUrl, setGifPreviewUrl] = useState<string | null>(null);
   const [gifSizeBytes, setGifSizeBytes] = useState<number>(0);
@@ -59,6 +67,7 @@ export function useExportController(params: {
     if (!videoRef.current || !activeSession || !project) return;
     setExporting(true);
     setExportProgress(0);
+    setExportDetail({ percent: 0, phase: 'main' });
     const t0 = performance.now();
     flashStatus('正在使用硬件加速渲染成片视频...', 0);
     try {
@@ -66,10 +75,11 @@ export function useExportController(params: {
         video: videoRef.current,
         session: activeSession,
         project,
-        fps: 30,
+        fps: exportFps,
         maxWidth: exportMaxWidth,
         format: 'auto',
         onProgress: setExportProgress,
+        onDetailProgress: setExportDetail,
       });
       const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1);
       const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
@@ -79,17 +89,21 @@ export function useExportController(params: {
 
       const engineTag = engine === 'webcodecs' ? 'WebCodecs 硬编' : '顺播模式';
       const audioTag = hasAudio ? ' · 含音轨' : '';
+      const hasBrowserPreview = (project.audioClips ?? []).some((c) => c.browserPreview);
+      const previewNote = hasBrowserPreview
+        ? '（浏览器原生预览语音未混入成片）'
+        : '';
 
       if (autoWipeRawAfterExport) {
         await deleteRecordingSession(activeSession.id);
         await onSessionWiped();
         flashStatus(
-          `成片已导出（${engineTag}${audioTag} · ${elapsedSec}s · ${formatBytes(blob.size)}），未打码原片已自动擦除`,
+          `成片已导出（${engineTag}${audioTag} · ${exportFps}fps · ${elapsedSec}s · ${formatBytes(blob.size)}）${previewNote}，未打码原片已自动擦除`,
           5500
         );
       } else {
         flashStatus(
-          `成片已导出（${engineTag}${audioTag} · ${elapsedSec}s · ${formatBytes(blob.size)}）`,
+          `成片已导出（${engineTag}${audioTag} · ${exportFps}fps · ${elapsedSec}s · ${formatBytes(blob.size)}）${previewNote}`,
           5000
         );
       }
@@ -97,11 +111,13 @@ export function useExportController(params: {
       flashStatus(`视频导出失败：${err instanceof Error ? err.message : String(err)}`, 5000);
     } finally {
       setExporting(false);
+      setExportDetail(null);
     }
   }, [
     videoRef,
     activeSession,
     project,
+    exportFps,
     exportMaxWidth,
     autoWipeRawAfterExport,
     flashStatus,
@@ -145,8 +161,11 @@ export function useExportController(params: {
   return {
     exporting,
     exportProgress,
+    exportDetail,
     exportMaxWidth,
     setExportMaxWidth,
+    exportFps,
+    setExportFps,
     autoWipeRawAfterExport,
     setAutoWipeRawAfterExport,
     gifPreviewUrl,

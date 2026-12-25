@@ -111,7 +111,7 @@ export const SidePanelApp: React.FC = () => {
       <div className="between">
         <div className="row">
           <Terminal size={16} color="#818cf8" />
-          <strong>Wosix Studio 2.0 · AI 监控面板</strong>
+          <strong>Wosix Studio 2.2.2 · AI 监控面板</strong>
         </div>
         <span className={`badge badge-${state === 'processing' ? 'paused' : state}`}>
           {state === 'recording' && <span className="dot dot-pulse" />}

@@ -59,7 +59,23 @@ afterAll(() => {
 });
 
 describe('AI Bridge (ego-recorder-helper.mjs) E2E Fallback Pipeline', () => {
-  it('runs full unattended CDP fallback demo flow and generates timeline, MP4, and GIF', async () => {
+  it('refuses silent CDP fallback by default when extension is unavailable or not armed', async () => {
+    const unavailablePage = {
+      async evaluate() {
+        return { available: false, armed: false, state: 'unavailable' };
+      },
+    };
+    await expect(connectRecorder(unavailablePage)).rejects.toThrow(/window\.__EGO_RECORDER__/);
+
+    const unarmedPage = {
+      async evaluate() {
+        return { available: true, armed: false, state: 'idle' };
+      },
+    };
+    await expect(connectRecorder(unarmedPage)).rejects.toThrow(/尚未开启 AI 待命/);
+  });
+
+  it('runs full unattended CDP fallback demo flow when allowFallback is explicitly true', async () => {
     let frameIdx = 0;
     const actions = [];
 
@@ -96,6 +112,7 @@ describe('AI Bridge (ego-recorder-helper.mjs) E2E Fallback Pipeline', () => {
     const rec = await connectRecorder(mockPage, {
       fps: 10,
       outputDir: tempOutDir,
+      allowFallback: true,
     });
 
     expect(rec.mode).toBe('cdp-fallback');

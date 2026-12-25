@@ -5,12 +5,15 @@ import {
   Clock,
   Crosshair,
   EyeOff,
+  Image as ImageIcon,
   MousePointer,
   Pause,
   Play,
   Square,
   Trash2,
 } from 'lucide-react';
+import { ensureProjectAssetsLoaded } from '../../core/asset-cache';
+import { renderCoverCard, renderIntroCard, renderOutroCard } from '../../core/card-renderer';
 import {
   ProjectRenderMeta,
   projectNormToCanvas,
@@ -18,7 +21,13 @@ import {
   resolveCanvasDimensions,
   unprojectCanvasToNorm,
 } from '../../core/project-renderer';
-import { AnnotationItem, EditProject, TimelineMapper, ZoomSegment } from '../../shared/edit-project';
+import {
+  AnnotationItem,
+  EditProject,
+  getProjectTiming,
+  TimelineMapper,
+  ZoomSegment,
+} from '../../shared/edit-project';
 import { NormRect, RecordingSessionRecord } from '../../shared/types';
 import { StudioSelection } from './MultiTrackTimeline';
 
@@ -43,6 +52,7 @@ interface StageCanvasProps {
   onUpdateAnnotation: (id: string, patch: Partial<AnnotationItem>) => void;
   onDeleteAnnotation: (id: string) => void;
   onExportPng: (dataUrl: string) => void;
+  onSetAsCover?: (canvas: HTMLCanvasElement, sourceMs: number) => void;
 }
 
 function formatTimecode(ms: number): string {
@@ -70,17 +80,58 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
   onUpdateAnnotation,
   onDeleteAnnotation,
   onExportPng,
+  onSetAsCover,
 }) => {
+  const stageRef = useRef<HTMLElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const renderMetaRef = useRef<ProjectRenderMeta | null>(null);
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [dragCurr, setDragCurr] = useState<{ x: number; y: number } | null>(null);
   const [metaTick, setMetaTick] = useState(0);
+  const [assetTick, setAssetTick] = useState(0);
+  const [stageCssWidth, setStageCssWidth] = useState(960);
 
   // Live preview rect while dragging/resizing an annotation directly on stage
   const [liveAnnRect, setLiveAnnRect] = useState<{ id: string; rect: NormRect } | null>(null);
 
   const mapper = useMemo(() => new TimelineMapper(project.clips), [project.clips]);
+  const timing = useMemo(() => getProjectTiming(project), [project]);
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = Math.round(entry.contentRect.width);
+        if (w > 200) setStageCssWidth(w);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    ensureProjectAssetsLoaded(project).then(() => {
+      if (active) setAssetTick((t) => t + 1);
+    });
+    return () => {
+      active = false;
+    };
+  }, [
+    project.style.background?.type,
+    project.style.background?.wallpaperId,
+    project.style.background?.customImageKey,
+    project.style.cover?.enabled,
+    project.style.cover?.mode,
+    project.style.cover?.imageAssetKey,
+    project.style.introCard?.enabled,
+    project.style.introCard?.customLogoKey,
+    project.style.outroCard?.enabled,
+    project.style.outroCard?.customLogoKey,
+    project.style.outroCard?.qrMode,
+    project.style.outroCard?.customQrKey,
+  ]);
 
   // Inject live dragging rect into project view so Canvas renders it at 60fps without spamming Undo history
   const effectiveProject = useMemo(() => {
@@ -104,14 +155,18 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
       : null;
 
   const drawSingleFrame = useCallback(() => {
+    void assetTick;
     const canvas = canvasRef.current;
     const video = videoRef.current;
-    if (!canvas || !video || video.readyState < 2) return;
+    if (!canvas) return;
 
-    const srcW = video.videoWidth || session.width || 1280;
-    const srcH = video.videoHeight || session.height || 720;
-    // Cap live preview canvas width to 960px for ultra-fast 60fps scrubbing (exports use full res)
-    const dims = resolveCanvasDimensions(effectiveProject.style.aspectRatio, srcW, srcH, 960);
+    const srcW = (video && video.videoWidth) || session.width || 1280;
+    const srcH = (video && video.videoHeight) || session.height || 720;
+    // Retina-adaptive preview width: up to 1920px when paused for razor-sharp text, 1440px when playing/dragging
+    const dpr = Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+    const dynamicCap = isPlaying || Boolean(dragStart) || Boolean(liveAnnRect) ? 1440 : 1920;
+    const adaptiveMaxW = Math.min(dynamicCap, Math.max(960, Math.round(stageCssWidth * dpr)));
+    const dims = resolveCanvasDimensions(effectiveProject.style.aspectRatio, srcW, srcH, adaptiveMaxW);
     if (canvas.width !== dims.width || canvas.height !== dims.height) {
       canvas.width = dims.width;
       canvas.height = dims.height;
@@ -120,8 +175,41 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const mapped = mapper.outputToSource(outputTimeMs);
-    const sourceMs = mapped ? mapped.sourceMs : video.currentTime * 1000;
+    const leadInMs = timing.coverMs + timing.introMs;
+
+    if (timing.coverMs > 0 && outputTimeMs < timing.coverMs) {
+      renderCoverCard(ctx, canvas.width, canvas.height, effectiveProject, outputTimeMs);
+      renderMetaRef.current = null;
+      return;
+    }
+
+    if (timing.introMs > 0 && outputTimeMs < leadInMs) {
+      renderIntroCard(ctx, canvas.width, canvas.height, effectiveProject, outputTimeMs - timing.coverMs);
+      renderMetaRef.current = null;
+      return;
+    }
+
+    if (timing.outroMs > 0 && outputTimeMs >= leadInMs + timing.mainMs) {
+      renderOutroCard(
+        ctx,
+        canvas.width,
+        canvas.height,
+        effectiveProject,
+        outputTimeMs - leadInMs - timing.mainMs
+      );
+      renderMetaRef.current = null;
+      return;
+    }
+
+    if (!video || video.readyState < 2) return;
+
+    const mainOutMs = Math.max(0, outputTimeMs - leadInMs);
+    const mapped = mapper.outputToSource(mainOutMs);
+    const sourceMs = mapped
+      ? mapped.isHolding
+        ? Math.max(mapped.clip.sourceStartMs, mapped.clip.sourceEndMs - 1)
+        : mapped.sourceMs
+      : video.currentTime * 1000;
 
     const meta = renderProjectFrame(
       ctx,
@@ -131,7 +219,8 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
       effectiveProject,
       sourceMs,
       session.events,
-      session.cursorTrack ?? []
+      session.cursorTrack ?? [],
+      session.url
     );
     const prevMeta = renderMetaRef.current;
     renderMetaRef.current = meta;
@@ -153,7 +242,21 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
       ctx.fillRect(x, y, w, h);
       ctx.restore();
     }
-  }, [videoRef, session, effectiveProject, mapper, outputTimeMs, dragStart, dragCurr, toolMode]);
+  }, [
+    videoRef,
+    session,
+    effectiveProject,
+    mapper,
+    timing,
+    outputTimeMs,
+    dragStart,
+    dragCurr,
+    liveAnnRect,
+    isPlaying,
+    stageCssWidth,
+    toolMode,
+    assetTick,
+  ]);
 
   // Draw on state changes & during playback
   useEffect(() => {
@@ -436,7 +539,7 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
   ];
 
   return (
-    <section className="studio-stage">
+    <section ref={stageRef} className="studio-stage">
       {/* Centered Canvas Wrapper with Direct-Manipulation Overlays */}
       <div
         style={{
@@ -718,6 +821,23 @@ export const StageCanvas: React.FC<StageCanvasProps> = ({
         >
           <Camera size={14} />
         </button>
+        {onSetAsCover && (
+          <button
+            className="studio-icon-btn"
+            title="将当前画面设为视频封面页与项目缩略图"
+            onClick={() => {
+              if (!canvasRef.current) return;
+              const mainOutMs = Math.max(0, outputTimeMs - (timing.coverMs + timing.introMs));
+              const mapped = mapper.outputToSource(mainOutMs);
+              const srcMs = mapped
+                ? Math.round(mapped.sourceMs)
+                : Math.round((videoRef.current?.currentTime ?? 0) * 1000);
+              onSetAsCover(canvasRef.current, srcMs);
+            }}
+          >
+            <ImageIcon size={13} /> 设为封面
+          </button>
+        )}
       </div>
     </section>
   );

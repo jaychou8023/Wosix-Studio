@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Wosix Studio 2.1",
-  "version": "2.1.0",
-  "description": "Wosix Studio 2.0 — AI-friendly Web demo recorder with Screen Studio style spring zoom, Cherry-Pick GIF studio, and ego-browser protocol.",
+  "name": "Wosix Studio 2.2.2",
+  "version": "2.2.2",
+  "description": "Wosix Studio 2.2.2 — AI-friendly Web demo recorder with Screen Studio style spring zoom, brand presets, AI voiceover auto-pacing, Cherry-Pick GIF studio, and ego-browser protocol.",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -10,7 +10,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Wosix Studio 2.0",
+    "default_title": "Wosix Studio 2.2.2",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
@@ -57,7 +57,7 @@
         "default": "Alt+Shift+R",
         "mac": "Alt+Shift+R"
       },
-      "description": "Toggle Wosix Studio 2.0 / AI Armed standby"
+      "description": "Toggle Wosix Studio 2.2.2 / AI Armed standby"
     }
   },
   "web_accessible_resources": [
