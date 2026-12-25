@@ -1,5 +1,12 @@
 import { computeContentRect } from '../core/camera-engine';
 import {
+  evaluateRecordingHealth,
+  FRAME_SAMPLE_H,
+  FRAME_SAMPLE_W,
+  isFrameChanged,
+  rgbaToLumaSamples,
+} from '../core/recording-health';
+import {
   appendRecordingChunk,
   deleteDraftSession,
   getRecordingSession,
@@ -15,6 +22,7 @@ import {
   GifExportOptions,
   InteractionEvent,
   RecordingConfig,
+  RecordingHealth,
   resolveDimensions,
 } from '../shared/types';
 
@@ -30,7 +38,18 @@ let latestViewportWidth: number | undefined;
 let latestViewportHeight: number | undefined;
 let chunkSeq = 0;
 let totalChunkBytes = 0;
+let chunkWriteErrors = 0;
 let pendingChunkWrites: Promise<void> = Promise.resolve();
+
+// Lightweight 16x9 luma sampler for motion / frozen-frame detection
+const sampleCanvas = document.createElement('canvas');
+sampleCanvas.width = FRAME_SAMPLE_W;
+sampleCanvas.height = FRAME_SAMPLE_H;
+const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+let prevFrameSample: Uint8Array | null = null;
+let sampledFrames = 0;
+let changedFrameSamples = 0;
+let lastFrameSampleAt = 0;
 
 let activeMeta: {
   sessionId: string;
@@ -75,6 +94,45 @@ function pickBestMimeType(format: RecordingConfig['format']): string {
   return 'video/webm';
 }
 
+async function waitForVideoFrameReady(video: HTMLVideoElement, timeoutMs = 3000): Promise<boolean> {
+  if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+    return true;
+  }
+  return await new Promise<boolean>((resolve) => {
+    const start = performance.now();
+    const timer = window.setInterval(() => {
+      if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+        window.clearInterval(timer);
+        resolve(true);
+      } else if (performance.now() - start >= timeoutMs) {
+        window.clearInterval(timer);
+        resolve(false);
+      }
+    }, 60);
+  });
+}
+
+function sampleFrameMotion(): void {
+  if (!sampleCtx || !activeMeta) return;
+  const now = performance.now();
+  if (now - lastFrameSampleAt < 950) return;
+  lastFrameSampleAt = now;
+  try {
+    sampleCtx.drawImage(canvasEl, 0, 0, FRAME_SAMPLE_W, FRAME_SAMPLE_H);
+    const img = sampleCtx.getImageData(0, 0, FRAME_SAMPLE_W, FRAME_SAMPLE_H);
+    const luma = rgbaToLumaSamples(img.data);
+    sampledFrames += 1;
+    if (prevFrameSample) {
+      if (isFrameChanged(prevFrameSample, luma, FRAME_SAMPLE_W, FRAME_SAMPLE_H)) {
+        changedFrameSamples += 1;
+      }
+    }
+    prevFrameSample = luma;
+  } catch {
+    // ignore transient canvas read errors
+  }
+}
+
 async function initStream(streamId: string, captureAudio: boolean): Promise<{ ok: boolean; error?: string }> {
   try {
     if (tabStream) {
@@ -105,6 +163,7 @@ async function initStream(streamId: string, captureAudio: boolean): Promise<{ ok
     tabStream = await navigator.mediaDevices.getUserMedia(constraints);
     videoEl.srcObject = tabStream;
     await videoEl.play();
+    await waitForVideoFrameReady(videoEl, 2500);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -137,8 +196,14 @@ async function startRecording(payload: {
   latestViewportHeight = payload.viewportHeight;
   chunkSeq = 0;
   totalChunkBytes = 0;
+  chunkWriteErrors = 0;
+  prevFrameSample = null;
+  sampledFrames = 0;
+  changedFrameSamples = 0;
+  lastFrameSampleAt = 0;
   pendingChunkWrites = Promise.resolve();
 
+  await waitForVideoFrameReady(videoEl, 2000);
   const srcW = videoEl.videoWidth || 1920;
   const srcH = videoEl.videoHeight || 1080;
   const initialContent = computeContentRect(srcW, srcH, latestViewportWidth, latestViewportHeight);
@@ -190,28 +255,67 @@ async function startRecording(payload: {
     const vW = videoEl.videoWidth || srcW;
     const vH = videoEl.videoHeight || srcH;
     const contentRect = computeContentRect(vW, vH, latestViewportWidth, latestViewportHeight);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(
-      videoEl,
-      contentRect.x,
-      contentRect.y,
-      contentRect.width,
-      contentRect.height,
-      0,
-      0,
-      canvasEl.width,
-      canvasEl.height
-    );
+    const cw = canvasEl.width;
+    const ch = canvasEl.height;
+    const isOneToOne =
+      Math.round(contentRect.width) === cw && Math.round(contentRect.height) === ch;
+
+    ctx.fillStyle = '#0b0d13';
+    ctx.fillRect(0, 0, cw, ch);
+    if (isOneToOne) {
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(
+        videoEl,
+        Math.round(contentRect.x),
+        Math.round(contentRect.y),
+        cw,
+        ch,
+        0,
+        0,
+        cw,
+        ch
+      );
+    } else {
+      const scale = Math.min(
+        cw / Math.max(1, contentRect.width),
+        ch / Math.max(1, contentRect.height)
+      );
+      const drawW = Math.max(1, Math.round(contentRect.width * scale));
+      const drawH = Math.max(1, Math.round(contentRect.height * scale));
+      const drawX = Math.floor((cw - drawW) / 2);
+      const drawY = Math.floor((ch - drawH) / 2);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(
+        videoEl,
+        contentRect.x,
+        contentRect.y,
+        contentRect.width,
+        contentRect.height,
+        drawX,
+        drawY,
+        drawW,
+        drawH
+      );
+    }
+    sampleFrameMotion();
   };
 
   renderRawTick();
   stopRenderLoop();
   renderTimer = window.setInterval(renderRawTick, Math.max(8, Math.round(1000 / currentConfig.fps)));
 
+  const bitrateFloorMbps =
+    currentConfig.resolution === '2k' || currentConfig.resolution === 'native'
+      ? 20
+      : currentConfig.resolution === '720p'
+        ? 8
+        : 14;
+  const effectiveBitrateMbps = Math.max(currentConfig.bitrateMbps || 0, bitrateFloorMbps);
+
   mediaRecorder = new MediaRecorder(canvasStream, {
     mimeType,
-    videoBitsPerSecond: Math.round(currentConfig.bitrateMbps * 1_000_000),
+    videoBitsPerSecond: Math.round(effectiveBitrateMbps * 1_000_000),
   });
 
   // Stream chunks directly to IndexedDB every 2s to cap RAM usage and survive crashes (P0-3 & P1-4)
@@ -244,7 +348,9 @@ async function startRecording(payload: {
             viewportHeight: latestViewportHeight,
           });
         })
-        .catch(() => {});
+        .catch(() => {
+          chunkWriteErrors += 1;
+        });
     }
   };
 
@@ -252,12 +358,21 @@ async function startRecording(payload: {
   return { ok: true };
 }
 
-async function stopRecording(events: InteractionEvent[]): Promise<{
+async function stopRecording(
+  events: InteractionEvent[],
+  metaExtras?: {
+    initialUrl?: string;
+    finalUrl?: string;
+    visitedUrls?: string[];
+    wasBackgrounded?: boolean;
+  }
+): Promise<{
   ok: boolean;
   sessionId?: string;
   durationMs?: number;
   mimeType?: string;
   sizeBytes?: number;
+  health?: RecordingHealth;
   error?: string;
 }> {
   if (!mediaRecorder || !activeMeta) {
@@ -266,6 +381,9 @@ async function stopRecording(events: InteractionEvent[]): Promise<{
 
   const meta = activeMeta;
   const recorder = mediaRecorder;
+
+  // Capture one final frame motion sample before stopping
+  sampleFrameMotion();
 
   await new Promise<void>((resolve) => {
     recorder.onstop = () => resolve();
@@ -287,6 +405,19 @@ async function stopRecording(events: InteractionEvent[]): Promise<{
 
   const durationMs = Math.max(200, Math.round(performance.now() - meta.startedAt));
   const mergedEvents = events.length > 0 ? events : draftEvents;
+  const health = evaluateRecordingHealth({
+    durationMs,
+    sampledFrames,
+    changedFrameSamples,
+    eventCount: mergedEvents.length,
+    cursorSampleCount: cursorTrack.length,
+    initialUrl: metaExtras?.initialUrl || meta.url,
+    finalUrl: metaExtras?.finalUrl || meta.url,
+    visitedUrls: metaExtras?.visitedUrls ?? [meta.url],
+    wasBackgrounded: Boolean(metaExtras?.wasBackgrounded),
+    chunkWriteErrors,
+  });
+
   const editProject = createInitialEditProject({
     sessionId: meta.sessionId,
     durationMs,
@@ -300,7 +431,7 @@ async function stopRecording(events: InteractionEvent[]): Promise<{
   await saveRecordingSession({
     id: meta.sessionId,
     title: meta.title,
-    url: meta.url,
+    url: metaExtras?.finalUrl || meta.url,
     createdAt: meta.createdAt,
     durationMs,
     width: meta.width,
@@ -314,6 +445,7 @@ async function stopRecording(events: InteractionEvent[]): Promise<{
     viewportWidth: latestViewportWidth,
     viewportHeight: latestViewportHeight,
     editProject,
+    health,
     videoBlob: blob,
   });
 
@@ -326,6 +458,7 @@ async function stopRecording(events: InteractionEvent[]): Promise<{
     durationMs,
     mimeType: meta.mimeType,
     sizeBytes: blob.size,
+    health,
   };
 }
 
@@ -500,7 +633,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
 
       case 'OFFSCREEN_STOP_RECORDING':
-        sendResponse(await stopRecording((payload.events as InteractionEvent[]) ?? []));
+        sendResponse(
+          await stopRecording(
+            (payload.events as InteractionEvent[]) ?? [],
+            payload.metaExtras as
+              | {
+                  initialUrl?: string;
+                  finalUrl?: string;
+                  visitedUrls?: string[];
+                  wasBackgrounded?: boolean;
+                }
+              | undefined
+          )
+        );
         return;
 
       case 'OFFSCREEN_CAMERA_EVENT': {

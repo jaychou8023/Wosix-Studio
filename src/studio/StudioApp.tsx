@@ -18,19 +18,28 @@ import {
   detectIdleSpans,
   parseNaturalLanguageCommand,
 } from '../core/ai-editor-ops';
+import { invalidateBrandAsset, preloadBrandAsset } from '../core/asset-cache';
+import {
+  formatRecordingWarningText,
+  hasCriticalRecordingWarning,
+} from '../core/recording-health';
 import {
   clearAllRecordings,
   deleteDraftSession,
   deleteRecordingSession,
+  getBrandAsset,
   getRecordingSession,
   getStorageQuotaInfo,
   listDraftSessions,
   listRecordingSessions,
   recoverDraftSession,
+  saveBrandAsset,
+  updateRecordingSessionThumbnail,
   updateRecordingSessionTitle,
 } from '../core/storage';
 import {
   AnnotationItem,
+  createDefaultCoverPageStyle,
   createInitialEditProject,
   splitClipAtOutputTime,
   TimelineMapper,
@@ -45,8 +54,9 @@ import { InspectorPanel } from './components/InspectorPanel';
 import { LeftRailDrawer, RailTab } from './components/LeftRailDrawer';
 import { MultiTrackTimeline, StudioSelection } from './components/MultiTrackTimeline';
 import { StageCanvas, StageToolMode } from './components/StageCanvas';
-import { useAiStudioBridge } from './hooks/useAiStudioBridge';
+import { SetCoverBridgeOptions, useAiStudioBridge } from './hooks/useAiStudioBridge';
 import {
+  ExportFps,
   ExportMaxWidth,
   formatBytes,
   triggerBrowserDownload,
@@ -66,11 +76,13 @@ export const StudioApp: React.FC = () => {
   const [selection, setSelection] = useState<StudioSelection>(null);
   const [toolMode, setToolMode] = useState<StageToolMode>('select');
   const [pendingIdleSpans, setPendingIdleSpans] = useState<DetectedIdleSpan[]>([]);
+  const [protectCaptionsAndAudio, setProtectCaptionsAndAudio] = useState(true);
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
   const [showExportPopover, setShowExportPopover] = useState(false);
   const [showCherryPickModal, setShowCherryPickModal] = useState(false);
+  const [dismissedHealthId, setDismissedHealthId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -114,6 +126,7 @@ export const StudioApp: React.FC = () => {
     flushPendingSeek,
     resetPlayback,
   } = useTimelinePlayback(videoRef, project);
+  const leadInMs = timing.coverMs + timing.introMs;
 
   const refreshStorageStats = useCallback(async () => {
     const info = await getStorageQuotaInfo();
@@ -150,8 +163,11 @@ export const StudioApp: React.FC = () => {
   const {
     exporting,
     exportProgress,
+    exportDetail,
     exportMaxWidth,
     setExportMaxWidth,
+    exportFps,
+    setExportFps,
     autoWipeRawAfterExport,
     setAutoWipeRawAfterExport,
     gifPreviewUrl,
@@ -211,6 +227,172 @@ export const StudioApp: React.FC = () => {
     refreshSessions(params.get('session') || undefined);
   }, []);
 
+  const makeThumbnailDataUrl = (source: HTMLCanvasElement | HTMLImageElement): string => {
+    const srcW = source instanceof HTMLCanvasElement ? source.width : source.naturalWidth || source.width;
+    const srcH = source instanceof HTMLCanvasElement ? source.height : source.naturalHeight || source.height;
+    const maxW = 480;
+    const scale = srcW > maxW ? maxW / srcW : 1;
+    const w = Math.max(16, Math.round(srcW * scale));
+    const h = Math.max(16, Math.round(srcH * scale));
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d');
+    if (ctx) ctx.drawImage(source, 0, 0, w, h);
+    return c.toDataURL('image/jpeg', 0.82);
+  };
+
+  const handleSetAsCover = useCallback(
+    async (
+      canvas: HTMLCanvasElement,
+      sourceMs: number,
+      opts?: SetCoverBridgeOptions
+    ): Promise<{ ok: boolean; error?: string }> => {
+      if (!activeSession || !project) return { ok: false, error: 'No active session' };
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/png')
+      );
+      if (!blob) return { ok: false, error: 'Failed to encode cover PNG' };
+      const assetKey = `cover_${activeSession.id}_${Date.now().toString(36)}`;
+      await saveBrandAsset(assetKey, blob);
+      invalidateBrandAsset(assetKey);
+      await preloadBrandAsset(assetKey);
+
+      const thumbDataUrl = makeThumbnailDataUrl(canvas);
+      await updateRecordingSessionThumbnail(activeSession.id, thumbDataUrl).catch(() => {});
+      setActiveSession((prev) => (prev ? { ...prev, thumbnailDataUrl: thumbDataUrl } : prev));
+      setSessions((prev) =>
+        prev.map((s) => (s.id === activeSession.id ? { ...s, thumbnailDataUrl: thumbDataUrl } : s))
+      );
+
+      commitProject(
+        (prev) => {
+          const base = prev.style.cover ?? createDefaultCoverPageStyle();
+          return {
+            ...prev,
+            style: {
+              ...prev.style,
+              cover: {
+                ...base,
+                enabled: opts?.enabled ?? true,
+                mode: opts?.mode ?? base.mode,
+                durationMs: opts?.durationMs ?? base.durationMs,
+                imageAssetKey: assetKey,
+                sourceMs,
+                ...(opts?.title !== undefined ? { title: opts.title } : {}),
+                ...(opts?.subtitle !== undefined ? { subtitle: opts.subtitle } : {}),
+                ...(opts?.badgeText !== undefined ? { badgeText: opts.badgeText } : {}),
+                ...(opts?.showTitleOverlay !== undefined
+                  ? { showTitleOverlay: opts.showTitleOverlay }
+                  : opts?.title || opts?.subtitle
+                    ? { showTitleOverlay: true }
+                    : {}),
+              },
+            },
+          };
+        },
+        '设为视频封面页'
+      );
+      flashStatus('已将当前画面设为视频封面页与项目缩略图');
+      return { ok: true };
+    },
+    [activeSession, project, commitProject, flashStatus]
+  );
+
+  const handleCaptureCurrentCover = useCallback(
+    async (opts?: SetCoverBridgeOptions): Promise<{ ok: boolean; error?: string }> => {
+      if (!project) return { ok: false, error: 'No active project' };
+      if (outputTimeMs < leadInMs || outputTimeMs >= leadInMs + timing.mainMs) {
+        flashStatus('请将播放头移至主视频画面后再截取设为封面');
+        return { ok: false, error: 'Playhead is outside main video range' };
+      }
+      const canvas = document.querySelector('.studio-stage canvas') as HTMLCanvasElement | null;
+      if (!canvas || canvas.width === 0 || canvas.height === 0) {
+        flashStatus('当前预览画面尚未就绪，请稍后再试');
+        return { ok: false, error: 'Stage canvas not ready' };
+      }
+      const mapper = new TimelineMapper(project.clips);
+      const mainOutMs = Math.max(0, outputTimeMs - leadInMs);
+      const mapped = mapper.outputToSource(mainOutMs);
+      const srcMs = mapped
+        ? Math.round(mapped.sourceMs)
+        : Math.round((videoRef.current?.currentTime ?? 0) * 1000);
+      return await handleSetAsCover(canvas, srcMs, opts);
+    },
+    [project, outputTimeMs, leadInMs, timing.mainMs, handleSetAsCover, flashStatus]
+  );
+
+  const handleUploadCoverFile = useCallback(
+    async (file: File) => {
+      if (!activeSession || !project) return;
+      const assetKey = `cover_${activeSession.id}_${Date.now().toString(36)}`;
+      await saveBrandAsset(assetKey, file);
+      invalidateBrandAsset(assetKey);
+      await preloadBrandAsset(assetKey);
+
+      const url = URL.createObjectURL(file);
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('Invalid image'));
+          el.src = url;
+        });
+        const thumbDataUrl = makeThumbnailDataUrl(img);
+        await updateRecordingSessionThumbnail(activeSession.id, thumbDataUrl).catch(() => {});
+        setActiveSession((prev) => (prev ? { ...prev, thumbnailDataUrl: thumbDataUrl } : prev));
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === activeSession.id ? { ...s, thumbnailDataUrl: thumbDataUrl } : s
+          )
+        );
+      } catch {
+        // Non-blocking thumbnail generation
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+
+      commitProject(
+        (prev) => {
+          const base = prev.style.cover ?? createDefaultCoverPageStyle();
+          return {
+            ...prev,
+            style: {
+              ...prev.style,
+              cover: {
+                ...base,
+                enabled: true,
+                imageAssetKey: assetKey,
+              },
+            },
+          };
+        },
+        '上传自定义视频封面'
+      );
+      flashStatus(`已上传封面图：${file.name}`);
+    },
+    [activeSession, project, commitProject, flashStatus]
+  );
+
+  const handleDownloadCoverPng = useCallback(async () => {
+    if (!activeSession) return;
+    const assetKey = project?.style.cover?.imageAssetKey;
+    if (assetKey) {
+      const blob = await getBrandAsset(assetKey).catch(() => null);
+      if (blob) {
+        const url = URL.createObjectURL(blob);
+        triggerBrowserDownload(url, `${activeSession.id}-cover.png`);
+        window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+        flashStatus('已下载高清封面图 PNG');
+        return;
+      }
+    }
+    if (activeSession.thumbnailDataUrl) {
+      triggerBrowserDownload(activeSession.thumbnailDataUrl, `${activeSession.id}-cover.jpg`);
+      flashStatus('已下载项目封面缩略图');
+    }
+  }, [activeSession, project?.style.cover?.imageAssetKey, flashStatus]);
+
   useAiStudioBridge({
     project,
     activeSession,
@@ -219,6 +401,7 @@ export const StudioApp: React.FC = () => {
     handleRedo,
     handleExportVideo,
     handleExportGif,
+    onCaptureCover: handleCaptureCurrentCover,
   });
 
   const handleSaveTitle = async () => {
@@ -318,7 +501,7 @@ export const StudioApp: React.FC = () => {
 
   const handleSplitAtPlayhead = useCallback(() => {
     if (!project) return;
-    const mainOutputMs = outputTimeMs - timing.introMs;
+    const mainOutputMs = outputTimeMs - leadInMs;
     if (mainOutputMs <= 0 || mainOutputMs >= timing.mainMs) {
       flashStatus('请将播放头移至主视频片段内再切断');
       return;
@@ -330,7 +513,7 @@ export const StudioApp: React.FC = () => {
       }),
       '在播放头切断片段'
     );
-  }, [project, outputTimeMs, timing.introMs, timing.mainMs, commitProject, flashStatus]);
+  }, [project, outputTimeMs, leadInMs, timing.mainMs, commitProject, flashStatus]);
 
   const handleDeleteSelected = useCallback(() => {
     if (!selection || !project) return;
@@ -393,17 +576,22 @@ export const StudioApp: React.FC = () => {
   const handleDetectIdleSpans = useCallback(() => {
     if (!project || !activeSession) return;
     const spans = detectIdleSpans(project, activeSession.events, {
-      minIdleMs: 1800,
-      keepPaddingMs: 450,
+      minIdleMs: 3000,
+      keepPaddingMs: 650,
+      respectCaptionsAndAudio: protectCaptionsAndAudio,
     });
     setPendingIdleSpans(spans);
     if (spans.length === 0) {
-      flashStatus('当前视频节奏紧凑，未检测到明显等待空镜');
+      flashStatus(
+        protectCaptionsAndAudio
+          ? '当前视频节奏紧凑，未检测到可删空镜（已自动保护字幕与配音时段）'
+          : '当前视频节奏紧凑，未检测到明显等待空镜'
+      );
     } else {
       const sec = (spans.reduce((acc, s) => acc + s.durationMs, 0) / 1000).toFixed(1);
       flashStatus(`检测到 ${spans.length} 处空镜（共 ${sec}s），请在时间轴采纳或忽略`);
     }
-  }, [project, activeSession, flashStatus]);
+  }, [project, activeSession, protectCaptionsAndAudio, flashStatus]);
 
   const handleAcceptIdleSpan = useCallback(
     (span: DetectedIdleSpan) => {
@@ -452,7 +640,7 @@ export const StudioApp: React.FC = () => {
   const addZoomAtPlayhead = useCallback(() => {
     if (!project) return;
     const mapper = new TimelineMapper(project.clips);
-    const mainMs = Math.max(0, Math.min(timing.mainMs, outputTimeMs - timing.introMs));
+    const mainMs = Math.max(0, Math.min(timing.mainMs, outputTimeMs - leadInMs));
     const srcMs = mapper.outputToSource(mainMs)?.sourceMs ?? 0;
     const id = `zoom_${Date.now().toString(36)}`;
     commitProject(
@@ -475,12 +663,12 @@ export const StudioApp: React.FC = () => {
       '添加镜头聚焦'
     );
     setSelection({ kind: 'zoom', id });
-  }, [project, outputTimeMs, timing.introMs, timing.mainMs, commitProject]);
+  }, [project, outputTimeMs, leadInMs, timing.mainMs, commitProject]);
 
   const addCaptionAtPlayhead = useCallback(() => {
     if (!project) return;
     const mapper = new TimelineMapper(project.clips);
-    const mainMs = Math.max(0, Math.min(timing.mainMs, outputTimeMs - timing.introMs));
+    const mainMs = Math.max(0, Math.min(timing.mainMs, outputTimeMs - leadInMs));
     const srcMs = mapper.outputToSource(mainMs)?.sourceMs ?? 0;
     const id = `cap_${Date.now().toString(36)}`;
     commitProject(
@@ -501,7 +689,7 @@ export const StudioApp: React.FC = () => {
       '添加步骤字幕'
     );
     setSelection({ kind: 'caption', id });
-  }, [project, outputTimeMs, timing.introMs, timing.mainMs, commitProject]);
+  }, [project, outputTimeMs, leadInMs, timing.mainMs, commitProject]);
 
   return (
     <div className="studio-root">
@@ -512,7 +700,15 @@ export const StudioApp: React.FC = () => {
           muted
           playsInline
           preload="auto"
-          style={{ display: 'none' }}
+          style={{
+            position: 'fixed',
+            left: -9999,
+            top: -9999,
+            width: 2,
+            height: 2,
+            opacity: 0.001,
+            pointerEvents: 'none',
+          }}
           onLoadedData={() => setOutputTimeMs((t) => t)}
           onSeeked={flushPendingSeek}
         />
@@ -547,7 +743,7 @@ export const StudioApp: React.FC = () => {
               fontWeight: 600,
             }}
           >
-            v2.2.0
+            v2.2.2
           </span>
           <a
             href="https://github.com/jaychou8023/Wosix-Studio"
@@ -745,6 +941,23 @@ export const StudioApp: React.FC = () => {
                   </div>
                 </div>
 
+                {/* Export FPS Selector */}
+                <div className="between" style={{ fontSize: 11.5 }}>
+                  <span style={{ color: 'var(--text-muted)' }}>导出帧率</span>
+                  <div className="row" style={{ gap: 4 }}>
+                    {([24, 30, 60] as ExportFps[]).map((f) => (
+                      <button
+                        key={f}
+                        className={`studio-icon-btn ${exportFps === f ? 'active' : ''}`}
+                        style={{ padding: '2px 7px', fontSize: 11 }}
+                        onClick={() => setExportFps(f)}
+                      >
+                        {f}fps
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 {/* Privacy Auto-Wipe Toggle (P0-2) */}
                 <label
                   className="row"
@@ -821,7 +1034,28 @@ export const StudioApp: React.FC = () => {
               </div>
 
               {exporting && (
-                <div style={{ marginTop: 10 }}>
+                <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  <div className="between" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                    <span>
+                      {exportDetail?.phase === 'cover'
+                        ? '正在生成封面帧...'
+                        : exportDetail?.phase === 'intro'
+                          ? '正在渲染片头...'
+                          : exportDetail?.phase === 'outro'
+                            ? '正在渲染片尾...'
+                            : exportDetail?.phase === 'audio'
+                              ? '正在混音编码...'
+                              : exportDetail?.phase === 'mux'
+                                ? '正在封装 MP4...'
+                                : '正在渲染编码...'}
+                    </span>
+                    <span>
+                      {exportProgress}%
+                      {typeof exportDetail?.etaSec === 'number' && exportDetail.etaSec > 0
+                        ? ` · 约 ${exportDetail.etaSec}s`
+                        : ''}
+                    </span>
+                  </div>
                   <div
                     style={{
                       height: 4,
@@ -898,6 +1132,8 @@ export const StudioApp: React.FC = () => {
           onClearAllSessions={handleClearAllSessions}
           onRecoverDraft={handleRecoverDraft}
           onDiscardDraft={handleDiscardDraft}
+          protectCaptionsAndAudio={protectCaptionsAndAudio}
+          onToggleProtectCaptionsAndAudio={setProtectCaptionsAndAudio}
           onDetectIdleSpans={handleDetectIdleSpans}
           onAcceptAllIdle={handleAcceptAllIdle}
           onClearIdleSpans={() => setPendingIdleSpans([])}
@@ -924,21 +1160,76 @@ export const StudioApp: React.FC = () => {
             setSelection(sel);
             if (typeof sourceMs === 'number' && project) {
               const out = new TimelineMapper(project.clips).sourceToOutput(sourceMs);
-              if (out !== null) seekOutput(timing.introMs + out);
+              if (out !== null) seekOutput(leadInMs + out);
             }
           }}
-          currentOutputMs={Math.max(0, outputTimeMs - timing.introMs)}
+          currentOutputMs={Math.max(0, outputTimeMs - leadInMs)}
           onUpdateAudioClips={(nextClips, label) => {
             commitProject((prev) => ({ ...prev, audioClips: nextClips }), label);
           }}
-          onSeekOutput={(ms) => seekOutput(timing.introMs + ms)}
+          onSeekOutput={(ms) => seekOutput(leadInMs + ms)}
           onUpdateProject={commitProject}
           onClearSelection={() => setSelection(null)}
+          coverPreviewDataUrl={activeSession?.thumbnailDataUrl ?? null}
+          onCaptureCurrentCover={() => { void handleCaptureCurrentCover(); }}
+          onUploadCoverFile={(file) => { void handleUploadCoverFile(file); }}
+          onDownloadCoverPng={() => { void handleDownloadCoverPng(); }}
           onNotify={flashStatus}
         />
 
         {activeSession && project ? (
-          <>
+          <div style={{ position: 'relative', flex: 1, display: 'flex', minWidth: 0, minHeight: 0 }}>
+            {(() => {
+              const showHealthBanner =
+                dismissedHealthId !== activeSession.id &&
+                (hasCriticalRecordingWarning(activeSession.health) ||
+                  (!activeSession.health &&
+                    activeSession.durationMs >= 4000 &&
+                    activeSession.events.length === 0 &&
+                    (activeSession.cursorTrack?.length ?? 0) === 0));
+              if (!showHealthBanner) return null;
+              const warnSummary = activeSession.health?.warnings?.length
+                ? activeSession.health.warnings.map(formatRecordingWarningText).join('；')
+                : '本次录制未捕获任何交互事件与鼠标轨迹，请检查是否录错标签页或停留在登录页。';
+              const motionNote = activeSession.health
+                ? `（画面动态率 ${Math.round(activeSession.health.motionRatio * 100)}% · 交互 ${activeSession.health.eventCount} · 轨迹 ${activeSession.health.cursorSampleCount}）`
+                : '';
+              return (
+                <div
+                  style={{
+                    position: 'absolute',
+                    top: 10,
+                    left: 16,
+                    right: 316,
+                    zIndex: 40,
+                    padding: '8px 12px',
+                    borderRadius: 9,
+                    background: 'rgba(120, 53, 15, 0.92)',
+                    border: '1px solid rgba(251, 191, 36, 0.65)',
+                    color: '#fef3c7',
+                    fontSize: 11.5,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
+                  }}
+                >
+                  <span>
+                    <strong>录制异常提醒：</strong>
+                    {warnSummary}
+                    {motionNote}
+                  </span>
+                  <button
+                    className="studio-icon-btn"
+                    style={{ fontSize: 11, padding: '2px 8px', color: '#fde68a', flexShrink: 0 }}
+                    onClick={() => setDismissedHealthId(activeSession.id)}
+                  >
+                    知道了
+                  </button>
+                </div>
+              );
+            })()}
             <StageCanvas
               videoRef={videoRef}
               session={activeSession}
@@ -952,7 +1243,7 @@ export const StudioApp: React.FC = () => {
               onTogglePlay={() => setIsPlaying((p) => !p)}
               onRefocusPoint={(nx, ny) => {
                 const mapper = new TimelineMapper(project.clips);
-                const mainMs = Math.max(0, Math.min(timing.mainMs, outputTimeMs - timing.introMs));
+                const mainMs = Math.max(0, Math.min(timing.mainMs, outputTimeMs - leadInMs));
                 const srcMs = mapper.outputToSource(mainMs)?.sourceMs ?? 0;
                 if (selection?.kind === 'zoom') {
                   commitProject(
@@ -1011,7 +1302,7 @@ export const StudioApp: React.FC = () => {
               }}
               onCreateAnnotationRect={(type, rect) => {
                 const mapper = new TimelineMapper(project.clips);
-                const mainMs = Math.max(0, Math.min(timing.mainMs, outputTimeMs - timing.introMs));
+                const mainMs = Math.max(0, Math.min(timing.mainMs, outputTimeMs - leadInMs));
                 const srcMs = mapper.outputToSource(mainMs)?.sourceMs ?? 0;
                 const id = `ann_${Date.now().toString(36)}`;
                 commitProject(
@@ -1066,6 +1357,9 @@ export const StudioApp: React.FC = () => {
                 triggerBrowserDownload(dataUrl, `${activeSession.id}-frame.png`);
                 flashStatus('已导出当前帧高清 PNG');
               }}
+              onSetAsCover={(canvas, srcMs) => {
+                void handleSetAsCover(canvas, srcMs);
+              }}
             />
 
             <InspectorPanel
@@ -1074,7 +1368,7 @@ export const StudioApp: React.FC = () => {
               onClearSelection={() => setSelection(null)}
               onUpdateProject={commitProject}
             />
-          </>
+          </div>
         ) : (
           <div
             className="studio-stage"

@@ -250,6 +250,30 @@ export async function updateRecordingSessionTitle(id: string, title: string): Pr
 }
 
 /**
+ * Updates only the thumbnail data URL of a recording session without touching videoBlob.
+ */
+export async function updateRecordingSessionThumbnail(
+  id: string,
+  thumbnailDataUrl: string
+): Promise<void> {
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_SESSION_META, 'readwrite');
+    const store = tx.objectStore(STORE_SESSION_META);
+    const req = store.get(id);
+    req.onsuccess = () => {
+      const existing = req.result as RecordingSessionMeta | undefined;
+      if (existing) {
+        store.put({ ...existing, thumbnailDataUrl });
+      }
+    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to update thumbnail'));
+  });
+  db.close();
+}
+
+/**
  * Permanently wipes ALL local recordings, raw unblurred blobs, drafts, and audio caches (P0-2).
  */
 export async function clearAllRecordings(): Promise<void> {

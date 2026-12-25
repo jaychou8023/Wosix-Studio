@@ -9,6 +9,18 @@ export type AspectRatioPreset = 'auto' | '16:9' | '4:3' | '1:1' | '9:16';
 
 export type Camera3DPreset = 'off' | 'tilt-left' | 'tilt-right' | 'cinematic-follow';
 
+export type CinematicShotId =
+  | 'auto'
+  | 'orbit-left'
+  | 'orbit-right'
+  | 'hero-low-angle'
+  | 'top-down-desk'
+  | 'dolly-sweep'
+  | 'focus-push';
+
+export type Camera3DTransitionMode = 'zoom-triggered' | 'always-3d';
+export type Camera3DFocusMode = 'auto-cursor' | 'zoom-only' | 'center';
+
 export interface Camera3DStyle {
   enabled: boolean;
   preset: Camera3DPreset;
@@ -20,6 +32,16 @@ export interface Camera3DStyle {
   vignette: number;       // 暗角强度 0 ~ 1
   dynamicFollow: boolean; // 是否随缩放镜头焦点动态微调角度（视差）
   fullBleed: boolean;     // true=倾斜画面铺满画布；false=3D 悬浮卡片
+  /** 平面↔3D 过渡模式，默认 'zoom-triggered'（非聚焦完全平面高清，聚焦丝滑推入 3D） */
+  transitionMode?: Camera3DTransitionMode;
+  /** 平面↔3D 过渡时长（ms），250 ~ 1200，默认 520 */
+  transitionMs?: number;
+  /** 景深焦点追踪模式，默认 'auto-cursor'（聚焦锁定目标，平时跟随鼠标） */
+  focusMode?: Camera3DFocusMode;
+  /** 开启电影跟拍多机位随机切换（每段聚焦自动切换不同角度），cinematic-follow 默认 true */
+  motionVariety?: boolean;
+  /** 确定性随机种子（保证实时预览与导出完全一致，支持“换一批角度”） */
+  motionSeed?: number;
 }
 
 export const CAMERA_3D_PRESET_VALUES: Record<
@@ -34,6 +56,10 @@ export const CAMERA_3D_PRESET_VALUES: Record<
     | 'vignette'
     | 'dynamicFollow'
     | 'fullBleed'
+    | 'transitionMode'
+    | 'transitionMs'
+    | 'focusMode'
+    | 'motionVariety'
   >
 > = {
   'tilt-left': {
@@ -45,6 +71,10 @@ export const CAMERA_3D_PRESET_VALUES: Record<
     vignette: 0.35,
     dynamicFollow: true,
     fullBleed: true,
+    transitionMode: 'zoom-triggered',
+    transitionMs: 520,
+    focusMode: 'auto-cursor',
+    motionVariety: false,
   },
   'tilt-right': {
     rotateX: 7,
@@ -55,6 +85,10 @@ export const CAMERA_3D_PRESET_VALUES: Record<
     vignette: 0.35,
     dynamicFollow: true,
     fullBleed: true,
+    transitionMode: 'zoom-triggered',
+    transitionMs: 520,
+    focusMode: 'auto-cursor',
+    motionVariety: false,
   },
   'cinematic-follow': {
     rotateX: 9,
@@ -65,6 +99,10 @@ export const CAMERA_3D_PRESET_VALUES: Record<
     vignette: 0.45,
     dynamicFollow: true,
     fullBleed: true,
+    transitionMode: 'zoom-triggered',
+    transitionMs: 520,
+    focusMode: 'auto-cursor',
+    motionVariety: true,
   },
 };
 
@@ -80,6 +118,11 @@ export function createDefaultCamera3DStyle(): Camera3DStyle {
     vignette: 0.35,
     dynamicFollow: true,
     fullBleed: true,
+    transitionMode: 'zoom-triggered',
+    transitionMs: 520,
+    focusMode: 'auto-cursor',
+    motionVariety: false,
+    motionSeed: 42,
   };
 }
 
@@ -105,6 +148,8 @@ export interface VideoClip {
   sourceStartMs: number;
   sourceEndMs: number;
   speed: number; // 0.5 ~ 4.0
+  /** Optional freeze-frame extension at clip end (output ms) for voiceover auto-pacing */
+  holdEndMs?: number;
 }
 
 export interface ZoomSegment {
@@ -117,6 +162,8 @@ export interface ZoomSegment {
   springPreset: SpringPreset;
   sourceEventId?: string;
   aiGenerated?: boolean;
+  /** 可选：单独覆盖该缩放段的 3D 运镜机位（默认 'auto' 自动分配） */
+  shotId?: CinematicShotId;
 }
 
 export interface CaptionItem {
@@ -297,7 +344,36 @@ export function createDefaultOutroCardStyle(): OutroCardStyle {
   };
 }
 
+export interface CoverPageStyle {
+  enabled: boolean;
+  /** 'poster-frame' prepends a short cover poster at t=0; 'intro-backdrop' uses cover image as blurred intro card backdrop */
+  mode: 'poster-frame' | 'intro-backdrop';
+  /** IndexedDB brandAssets key storing the captured or uploaded cover image */
+  imageAssetKey?: string;
+  /** Source timestamp (ms) when captured from a video frame */
+  sourceMs?: number;
+  /** Poster-frame duration in ms (150..3000, default 300ms for instant social/player thumbnail) */
+  durationMs: number;
+  showTitleOverlay: boolean;
+  title?: string;
+  subtitle?: string;
+  badgeText?: string;
+}
+
+export function createDefaultCoverPageStyle(): CoverPageStyle {
+  return {
+    enabled: false,
+    mode: 'poster-frame',
+    durationMs: 300,
+    showTitleOverlay: false,
+    title: '',
+    subtitle: '',
+    badgeText: 'FEATURED',
+  };
+}
+
 export interface ProjectTiming {
+  coverMs: number;
   introMs: number;
   mainMs: number;
   outroMs: number;
@@ -306,12 +382,17 @@ export interface ProjectTiming {
 
 export function getProjectTiming(project: EditProject | null | undefined): ProjectTiming {
   if (!project) {
-    return { introMs: 0, mainMs: 0, outroMs: 0, totalMs: 0 };
+    return { coverMs: 0, introMs: 0, mainMs: 0, outroMs: 0, totalMs: 0 };
   }
   const mapper = new TimelineMapper(project.clips);
   const mainMs = mapper.getTotalOutputDurationMs();
+  const cover = project.style.cover;
   const intro = project.style.introCard;
   const outro = project.style.outroCard;
+  const coverMs =
+    cover?.enabled && cover.mode === 'poster-frame'
+      ? Math.min(3000, Math.max(150, Math.round(cover.durationMs || 300)))
+      : 0;
   const introMs = intro?.enabled
     ? Math.min(5000, Math.max(1200, Math.round(intro.durationMs || 2200)))
     : 0;
@@ -319,10 +400,11 @@ export function getProjectTiming(project: EditProject | null | undefined): Proje
     ? Math.min(6000, Math.max(1500, Math.round(outro.durationMs || 2800)))
     : 0;
   return {
+    coverMs,
     introMs,
     mainMs,
     outroMs,
-    totalMs: introMs + mainMs + outroMs,
+    totalMs: coverMs + introMs + mainMs + outroMs,
   };
 }
 
@@ -341,6 +423,7 @@ export interface CanvasStyle {
   background?: BackgroundStyle;
   windowChrome?: WindowChromeStyle;
   shadow?: ShadowStyle;
+  cover?: CoverPageStyle;
   introCard?: IntroCardStyle;
   outroCard?: OutroCardStyle;
   activePresetId?: string;
@@ -366,6 +449,7 @@ export interface MappedOutputPoint {
   sourceMs: number;
   clipOutputStartMs: number;
   clipOutputEndMs: number;
+  isHolding?: boolean;
 }
 
 export class TimelineMapper {
@@ -374,7 +458,9 @@ export class TimelineMapper {
     clip: VideoClip;
     clipIndex: number;
     outStart: number;
+    playEnd: number;
     outEnd: number;
+    holdMs: number;
   }>;
   private readonly totalOutputMs: number;
 
@@ -384,14 +470,19 @@ export class TimelineMapper {
     let cursor = 0;
     for (let i = 0; i < this.clips.length; i++) {
       const clip = this.clips[i];
-      const dur = (clip.sourceEndMs - clip.sourceStartMs) / clip.speed;
+      const playDur = (clip.sourceEndMs - clip.sourceStartMs) / clip.speed;
+      const holdMs = Math.max(0, clip.holdEndMs ?? 0);
+      const playEnd = cursor + playDur;
+      const outEnd = playEnd + holdMs;
       this.ranges.push({
         clip,
         clipIndex: i,
         outStart: cursor,
-        outEnd: cursor + dur,
+        playEnd,
+        outEnd,
+        holdMs,
       });
-      cursor += dur;
+      cursor = outEnd;
     }
     this.totalOutputMs = cursor;
   }
@@ -411,6 +502,16 @@ export class TimelineMapper {
       const r = this.ranges[i];
       const isLast = i === this.ranges.length - 1;
       if (clamped < r.outEnd || (isLast && clamped <= r.outEnd)) {
+        if (r.holdMs > 0 && clamped >= r.playEnd) {
+          return {
+            clipIndex: r.clipIndex,
+            clip: r.clip,
+            sourceMs: r.clip.sourceEndMs,
+            clipOutputStartMs: r.outStart,
+            clipOutputEndMs: r.outEnd,
+            isHolding: true,
+          };
+        }
         const localOut = Math.max(0, clamped - r.outStart);
         const sourceMs = Math.min(
           r.clip.sourceEndMs,
@@ -422,6 +523,7 @@ export class TimelineMapper {
           sourceMs,
           clipOutputStartMs: r.outStart,
           clipOutputEndMs: r.outEnd,
+          isHolding: false,
         };
       }
     }
@@ -432,16 +534,21 @@ export class TimelineMapper {
       sourceMs: last.clip.sourceEndMs,
       clipOutputStartMs: last.outStart,
       clipOutputEndMs: last.outEnd,
+      isHolding: last.holdMs > 0,
     };
   }
 
   sourceToOutput(sourceMs: number): number | null {
+    let fallback: number | null = null;
     for (const r of this.ranges) {
-      if (sourceMs >= r.clip.sourceStartMs && sourceMs <= r.clip.sourceEndMs) {
+      if (sourceMs >= r.clip.sourceStartMs && sourceMs < r.clip.sourceEndMs) {
         return r.outStart + (sourceMs - r.clip.sourceStartMs) / r.clip.speed;
       }
+      if (sourceMs === r.clip.sourceEndMs) {
+        fallback = r.outStart + (sourceMs - r.clip.sourceStartMs) / r.clip.speed;
+      }
     }
-    return null;
+    return fallback;
   }
 
   /**
@@ -456,9 +563,11 @@ export class TimelineMapper {
       const overlapStart = Math.max(startMs, r.clip.sourceStartMs);
       const overlapEnd = Math.min(endMs, r.clip.sourceEndMs);
       if (overlapEnd > overlapStart) {
+        const baseEnd = r.outStart + (overlapEnd - r.clip.sourceStartMs) / r.clip.speed;
+        const extendHold = r.holdMs > 0 && endMs >= r.clip.sourceEndMs ? r.holdMs : 0;
         out.push({
           outStart: r.outStart + (overlapStart - r.clip.sourceStartMs) / r.clip.speed,
-          outEnd: r.outStart + (overlapEnd - r.clip.sourceStartMs) / r.clip.speed,
+          outEnd: baseEnd + extendHold,
         });
       }
     }
@@ -473,7 +582,7 @@ export function splitClipAtOutputTime(
 ): VideoClip[] {
   const mapper = new TimelineMapper(clips);
   const mapped = mapper.outputToSource(outputMs);
-  if (!mapped) return clips;
+  if (!mapped || mapped.isHolding) return clips;
 
   const { clip, clipIndex, sourceMs } = mapped;
   if (
@@ -487,11 +596,13 @@ export function splitClipAtOutputTime(
     ...clip,
     id: `${clip.id}_a_${Date.now().toString(36).slice(-3)}`,
     sourceEndMs: Math.round(sourceMs),
+    holdEndMs: undefined,
   };
   const right: VideoClip = {
     ...clip,
     id: `${clip.id}_b_${Date.now().toString(36).slice(-3)}`,
     sourceStartMs: Math.round(sourceMs),
+    holdEndMs: clip.holdEndMs,
   };
 
   return [...clips.slice(0, clipIndex), left, right, ...clips.slice(clipIndex + 1)];
@@ -499,7 +610,7 @@ export function splitClipAtOutputTime(
 
 export function createDefaultCanvasStyle(config?: Partial<RecordingConfig>): CanvasStyle {
   return {
-    aspectRatio: 'auto',
+    aspectRatio: '16:9',
     padding: config?.framePadding ?? 28,
     borderRadius: 14,
     backgroundGradient: config?.backgroundGradient ?? ['#0f172a', '#1e1b4b'],
@@ -600,7 +711,45 @@ export function createInitialEditProject(params: {
         endMs: Math.max(startMs + 400, endMs),
         text: ev.label!.trim(),
         position: 'bottom',
+        aiGenerated: false,
       });
+    }
+
+    // If no explicit caption events were emitted during recording, pre-populate natural captions
+    // from meaningful clicks/inputs/selects (excluding markers & sensitive inputs).
+    if (captions.length === 0 && cfg?.showCaptions !== false) {
+      const meaningful = params.events
+        .filter((e) => {
+          if (e.sensitive) return false;
+          if (e.type !== 'click' && e.type !== 'input' && e.type !== 'select') return false;
+          const label = (e.label ?? '').trim();
+          if (label.length < 2 || /^[\d\s\p{P}\p{S}]+$/u.test(label)) return false;
+          return true;
+        })
+        .sort((a, b) => a.timestampMs - b.timestampMs);
+
+      let step = 0;
+      for (const ev of meaningful) {
+        const startMs = Math.max(0, Math.round(ev.timestampMs));
+        const prev = captions[captions.length - 1];
+        if (prev && startMs - prev.startMs < 700) continue;
+        step += 1;
+        const prefix =
+          ev.type === 'click' ? '点击' : ev.type === 'input' ? '输入' : '选择';
+        const cleanLabel = ev.label!.trim().slice(0, 32);
+        const endMs = Math.min(safeDuration, startMs + 2200);
+        if (prev && prev.endMs > startMs) {
+          prev.endMs = Math.max(prev.startMs + 400, startMs - 50);
+        }
+        captions.push({
+          id: `cap_auto_${step}`,
+          startMs,
+          endMs: Math.max(startMs + 400, endMs),
+          text: `${prefix}${cleanLabel}`,
+          position: 'bottom',
+          aiGenerated: true,
+        });
+      }
     }
   }
 

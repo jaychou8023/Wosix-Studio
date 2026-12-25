@@ -1,10 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Camera,
   Check,
+  Download,
   EyeOff,
   Film,
   Focus,
   HardDrive,
+  Image as ImageIcon,
   ImagePlus,
   Mic,
   Palette,
@@ -37,6 +40,7 @@ import {
   AudioClip,
   CanvasStyle,
   createDefaultBackgroundStyle,
+  createDefaultCoverPageStyle,
   createDefaultIntroCardStyle,
   createDefaultOutroCardStyle,
   createDefaultWindowChromeStyle,
@@ -62,6 +66,8 @@ interface LeftRailDrawerProps {
   onClearAllSessions: () => void;
   onRecoverDraft: (draftId: string) => void;
   onDiscardDraft: (draftId: string) => void;
+  protectCaptionsAndAudio?: boolean;
+  onToggleProtectCaptionsAndAudio?: (value: boolean) => void;
   onDetectIdleSpans: () => void;
   onAcceptAllIdle: (mode: 'cut' | 'speedup') => void;
   onClearIdleSpans: () => void;
@@ -78,6 +84,10 @@ interface LeftRailDrawerProps {
   onNotify: (msg: string) => void;
   onUpdateProject?: (updater: (prev: EditProject) => EditProject, label?: string) => void;
   onClearSelection?: () => void;
+  coverPreviewDataUrl?: string | null;
+  onCaptureCurrentCover?: () => void;
+  onUploadCoverFile?: (file: File) => void;
+  onDownloadCoverPng?: () => void;
 }
 
 function formatDur(ms: number): string {
@@ -101,6 +111,8 @@ export const LeftRailDrawer: React.FC<LeftRailDrawerProps> = React.memo(({
   onClearAllSessions,
   onRecoverDraft,
   onDiscardDraft,
+  protectCaptionsAndAudio = true,
+  onToggleProtectCaptionsAndAudio,
   onDetectIdleSpans,
   onAcceptAllIdle,
   onClearIdleSpans,
@@ -117,6 +129,10 @@ export const LeftRailDrawer: React.FC<LeftRailDrawerProps> = React.memo(({
   onNotify,
   onUpdateProject,
   onClearSelection,
+  coverPreviewDataUrl,
+  onCaptureCurrentCover,
+  onUploadCoverFile,
+  onDownloadCoverPng,
 }) => {
   const [prompt, setPrompt] = useState('');
   const [confirmClearAll, setConfirmClearAll] = useState(false);
@@ -124,6 +140,7 @@ export const LeftRailDrawer: React.FC<LeftRailDrawerProps> = React.memo(({
   const [addingPreset, setAddingPreset] = useState(false);
   const [newPresetName, setNewPresetName] = useState('');
   const customBgInputRef = useRef<HTMLInputElement | null>(null);
+  const customCoverInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     loadCustomBrandPresets()
@@ -355,6 +372,25 @@ export const LeftRailDrawer: React.FC<LeftRailDrawerProps> = React.memo(({
                           transition: 'border-color 0.15s ease',
                         }}
                       >
+                        {s.thumbnailDataUrl && (
+                          <div
+                            style={{
+                              width: '100%',
+                              aspectRatio: '16 / 9',
+                              borderRadius: 6,
+                              overflow: 'hidden',
+                              marginBottom: 7,
+                              background: '#0b0d14',
+                              border: '1px solid rgba(255,255,255,0.08)',
+                            }}
+                          >
+                            <img
+                              src={s.thumbnailDataUrl}
+                              alt={s.title || s.id}
+                              style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                            />
+                          </div>
+                        )}
                         <div className="between" style={{ gap: 6 }}>
                           <strong
                             style={{
@@ -465,8 +501,29 @@ export const LeftRailDrawer: React.FC<LeftRailDrawerProps> = React.memo(({
                   <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.45 }}>
                     {pendingIdleSpans.length > 0
                       ? `已在视频轨标红待删空段，预计缩短 ${totalIdleSec}s，可逐段采纳或一键应用。`
-                      : '先在时间轴高亮标出等待/加载空段，预览无误后再采纳删除。'}
+                      : '先在时间轴高亮标出等待/加载空段（≥3s），预览无误后再采纳删除。'}
                   </div>
+                  {onToggleProtectCaptionsAndAudio && (
+                    <label
+                      className="row"
+                      style={{
+                        gap: 6,
+                        fontSize: 11,
+                        color: 'var(--text-secondary)',
+                        cursor: 'pointer',
+                        padding: '3px 6px',
+                        borderRadius: 6,
+                        background: 'rgba(255,255,255,0.04)',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={protectCaptionsAndAudio}
+                        onChange={(e) => onToggleProtectCaptionsAndAudio(e.target.checked)}
+                      />
+                      保护字幕与配音时段（不误剪讲解）
+                    </label>
+                  )}
 
                   {pendingIdleSpans.length === 0 ? (
                     <button className="studio-cta-btn" style={{ width: '100%', justifyContent: 'center' }} onClick={onDetectIdleSpans}>
@@ -654,6 +711,7 @@ export const LeftRailDrawer: React.FC<LeftRailDrawerProps> = React.memo(({
                 project={project}
                 currentOutputMs={currentOutputMs}
                 onUpdateAudioClips={onUpdateAudioClips}
+                onUpdateProject={onUpdateProject}
                 onSeekOutput={onSeekOutput}
                 onNotify={onNotify}
               />
@@ -899,6 +957,192 @@ export const LeftRailDrawer: React.FC<LeftRailDrawerProps> = React.memo(({
                     >
                       <ImagePlus size={12} /> 上传自定义背景图
                     </button>
+                  </div>
+
+                  {/* Video Cover Page Panel */}
+                  <div
+                    style={{
+                      borderTop: '1px solid var(--border-hairline)',
+                      paddingTop: 10,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    {(() => {
+                      const cover = project.style.cover ?? createDefaultCoverPageStyle();
+                      return (
+                        <>
+                          <div className="between">
+                            <strong style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                              <ImageIcon size={12} color="#fbbf24" /> 视频封面页
+                            </strong>
+                            <button
+                              type="button"
+                              className={`studio-switch ${cover.enabled ? 'on' : ''}`}
+                              onClick={() =>
+                                updateStyle(
+                                  { cover: { ...cover, enabled: !cover.enabled } },
+                                  cover.enabled ? '关闭视频封面页' : '开启视频封面页'
+                                )
+                              }
+                            />
+                          </div>
+
+                          {coverPreviewDataUrl && (
+                            <div
+                              style={{
+                                width: '100%',
+                                aspectRatio: '16 / 9',
+                                borderRadius: 7,
+                                overflow: 'hidden',
+                                border: '1px solid rgba(251, 191, 36, 0.35)',
+                                background: '#0b0d14',
+                              }}
+                            >
+                              <img
+                                src={coverPreviewDataUrl}
+                                alt="视频封面预览"
+                                style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                              />
+                            </div>
+                          )}
+
+                          <div className="grid-2">
+                            <button
+                              className={`studio-icon-btn ${cover.mode === 'poster-frame' ? 'active' : ''}`}
+                              style={{ justifyContent: 'center', padding: '4px 6px', fontSize: 10.5 }}
+                              onClick={() =>
+                                updateStyle(
+                                  { cover: { ...cover, enabled: true, mode: 'poster-frame' } },
+                                  '封面模式：首帧定格'
+                                )
+                              }
+                            >
+                              首帧定格
+                            </button>
+                            <button
+                              className={`studio-icon-btn ${cover.mode === 'intro-backdrop' ? 'active' : ''}`}
+                              style={{ justifyContent: 'center', padding: '4px 6px', fontSize: 10.5 }}
+                              onClick={() => {
+                                const curIntro = project.style.introCard ?? createDefaultIntroCardStyle();
+                                updateStyle(
+                                  {
+                                    cover: { ...cover, enabled: true, mode: 'intro-backdrop' },
+                                    introCard: { ...curIntro, enabled: true },
+                                  },
+                                  '封面模式：片头背景'
+                                );
+                              }}
+                            >
+                              片头背景
+                            </button>
+                          </div>
+
+                          {cover.mode === 'poster-frame' && (
+                            <>
+                              <div className="between" style={{ fontSize: 11 }}>
+                                <span style={{ color: 'var(--text-muted)' }}>定格时长</span>
+                                <div className="row" style={{ gap: 3 }}>
+                                  {[200, 300, 500, 1000].map((ms) => (
+                                    <button
+                                      key={ms}
+                                      className={`studio-icon-btn ${cover.durationMs === ms ? 'active' : ''}`}
+                                      style={{ padding: '2px 5px', fontSize: 10 }}
+                                      onClick={() =>
+                                        updateStyle(
+                                          { cover: { ...cover, enabled: true, durationMs: ms } },
+                                          `封面时长 ${(ms / 1000).toFixed(1)}s`
+                                        )
+                                      }
+                                    >
+                                      {(ms / 1000).toFixed(1)}s
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                              <div className="between" style={{ fontSize: 11 }}>
+                                <span style={{ color: 'var(--text-muted)' }}>叠加封面标题</span>
+                                <button
+                                  type="button"
+                                  className={`studio-switch ${cover.showTitleOverlay ? 'on' : ''}`}
+                                  onClick={() =>
+                                    updateStyle(
+                                      { cover: { ...cover, showTitleOverlay: !cover.showTitleOverlay } },
+                                      cover.showTitleOverlay ? '关闭封面标题叠加' : '开启封面标题叠加'
+                                    )
+                                  }
+                                />
+                              </div>
+                              {cover.showTitleOverlay && (
+                                <input
+                                  value={cover.title ?? ''}
+                                  placeholder="输入封面主标题..."
+                                  onChange={(e) =>
+                                    updateStyle(
+                                      { cover: { ...cover, enabled: true, title: e.target.value } },
+                                      '编辑封面主标题'
+                                    )
+                                  }
+                                  style={{
+                                    width: '100%',
+                                    padding: '4px 7px',
+                                    fontSize: 11,
+                                    background: 'var(--bg-base)',
+                                    border: '1px solid var(--border-hairline)',
+                                    borderRadius: 6,
+                                  }}
+                                />
+                              )}
+                            </>
+                          )}
+
+                          <div className="grid-2">
+                            {onCaptureCurrentCover && (
+                              <button
+                                className="studio-icon-btn"
+                                style={{ justifyContent: 'center', padding: '5px 6px', fontSize: 10.5, background: 'var(--bg-elevated)' }}
+                                onClick={onCaptureCurrentCover}
+                              >
+                                <Camera size={11} /> 截取当前帧
+                              </button>
+                            )}
+                            {onUploadCoverFile && (
+                              <>
+                                <input
+                                  ref={customCoverInputRef}
+                                  type="file"
+                                  accept="image/*"
+                                  style={{ display: 'none' }}
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    if (f) onUploadCoverFile(f);
+                                    e.target.value = '';
+                                  }}
+                                />
+                                <button
+                                  className="studio-icon-btn"
+                                  style={{ justifyContent: 'center', padding: '5px 6px', fontSize: 10.5, background: 'var(--bg-elevated)' }}
+                                  onClick={() => customCoverInputRef.current?.click()}
+                                >
+                                  <ImagePlus size={11} /> 上传封面
+                                </button>
+                              </>
+                            )}
+                          </div>
+
+                          {coverPreviewDataUrl && onDownloadCoverPng && (
+                            <button
+                              className="studio-icon-btn"
+                              style={{ width: '100%', justifyContent: 'center', padding: '5px 8px', fontSize: 10.5 }}
+                              onClick={onDownloadCoverPng}
+                            >
+                              <Download size={11} /> 下载封面图 (PNG)
+                            </button>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
 
                   {/* Quick Packaging Toggles */}

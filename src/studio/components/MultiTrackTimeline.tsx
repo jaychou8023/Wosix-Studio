@@ -110,7 +110,9 @@ export const MultiTrackTimeline: React.FC<MultiTrackTimelineProps> = ({
 
   const mapper = useMemo(() => new TimelineMapper(project.clips), [project.clips]);
   const timing = useMemo(() => getProjectTiming(project), [project]);
+  const coverMs = timing.coverMs;
   const introMs = timing.introMs;
+  const leadInMs = coverMs + introMs;
   const mainMs = timing.mainMs;
   const outroMs = timing.outroMs;
   const totalOutMs = Math.max(200, timing.totalMs);
@@ -160,21 +162,22 @@ export const MultiTrackTimeline: React.FC<MultiTrackTimelineProps> = ({
     };
   }, [sessionId]);
 
-  // Magnetic snap points: clip edges, intro/outro boundaries, playhead, interaction keyframes
+  // Magnetic snap points: clip edges, cover/intro/outro boundaries, playhead, interaction keyframes
   const snapPointsMs = useMemo(() => {
     const pts: number[] = [0, totalOutMs];
-    if (introMs > 0) pts.push(introMs);
-    if (outroMs > 0) pts.push(introMs + mainMs);
+    if (coverMs > 0) pts.push(coverMs);
+    if (leadInMs > 0) pts.push(leadInMs);
+    if (outroMs > 0) pts.push(leadInMs + mainMs);
     for (const r of clipRanges) {
-      pts.push(r.outStart + introMs, r.outEnd + introMs);
+      pts.push(r.outStart + leadInMs, r.outEnd + leadInMs);
     }
     for (const ev of events) {
       if (ev.type === 'move') continue;
       const outT = mapper.sourceToOutput(ev.timestampMs);
-      if (outT !== null) pts.push(outT + introMs);
+      if (outT !== null) pts.push(outT + leadInMs);
     }
     return pts;
-  }, [clipRanges, events, introMs, mainMs, mapper, outroMs, totalOutMs]);
+  }, [clipRanges, coverMs, events, leadInMs, mainMs, mapper, outroMs, totalOutMs]);
 
   const snapTime = useCallback(
     (rawMs: number, extraSnapMs?: number) => {
@@ -287,8 +290,8 @@ export const MultiTrackTimeline: React.FC<MultiTrackTimelineProps> = ({
         previewOutEnd: initOutEnd,
       });
 
-      const minBound = introMs;
-      const maxBound = Math.max(introMs + minDurMs, introMs + mainMs);
+      const minBound = leadInMs;
+      const maxBound = Math.max(leadInMs + minDurMs, leadInMs + mainMs);
 
       const onMove = (ev: PointerEvent) => {
         const dx = ev.clientX - startX;
@@ -328,8 +331,8 @@ export const MultiTrackTimeline: React.FC<MultiTrackTimelineProps> = ({
         setBlockDrag(null);
 
         if (moved) {
-          const mainStart = Math.max(0, latestStart - introMs);
-          const mainEnd = Math.max(mainStart + minDurMs, latestEnd - introMs);
+          const mainStart = Math.max(0, latestStart - leadInMs);
+          const mainEnd = Math.max(mainStart + minDurMs, latestEnd - leadInMs);
           const mappedStart = mapper.outputToSource(mainStart)?.sourceMs ?? 0;
           const mappedEnd =
             mapper.outputToSource(mainEnd)?.sourceMs ?? project.sourceDurationMs;
@@ -345,7 +348,7 @@ export const MultiTrackTimeline: React.FC<MultiTrackTimelineProps> = ({
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
     },
-    [introMs, mainMs, mapper, onSeekOutput, onSelect, onUpdateBlockTiming, outputTimeMs, project.sourceDurationMs, snapTime, totalOutMs]
+    [leadInMs, mainMs, mapper, onSeekOutput, onSelect, onUpdateBlockTiming, outputTimeMs, project.sourceDurationMs, snapTime, totalOutMs]
   );
 
   const toPct = (ms: number) => `${Math.min(100, Math.max(0, (ms / totalOutMs) * 100))}%`;
@@ -482,7 +485,7 @@ export const MultiTrackTimeline: React.FC<MultiTrackTimelineProps> = ({
       </div>
 
       {/* Scrollable Multi-Track Canvas */}
-      <div style={{ flex: 1, overflowX: 'auto', overflowY: 'hidden', padding: '6px 14px 10px' }}>
+      <div style={{ flex: 1, overflowX: 'auto', overflowY: 'auto', padding: '6px 14px 10px' }}>
         <div
           style={{
             position: 'relative',
@@ -532,16 +535,28 @@ export const MultiTrackTimeline: React.FC<MultiTrackTimelineProps> = ({
                 <Film size={13} color="var(--text-muted)" /> 视频
               </div>
               <div className="row" style={{ height: 26, fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                <Focus size={13} color="#a78bfa" /> 智能镜头
+                <Focus size={13} color="#a78bfa" /> 镜头
+                {project.zooms.length > 0 && (
+                  <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>({project.zooms.length})</span>
+                )}
               </div>
               <div className="row" style={{ height: 26, fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                <Type size={13} color="#fbbf24" /> AI 字幕
+                <Type size={13} color="#fbbf24" /> 字幕
+                {project.captions.length > 0 && (
+                  <span style={{ fontSize: 10, color: '#fbbf24' }}>({project.captions.length})</span>
+                )}
               </div>
               <div className="row" style={{ height: 26, fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                <EyeOff size={13} color="#22d3ee" /> 隐私打码
+                <EyeOff size={13} color="#22d3ee" /> 打码
+                {project.annotations.length > 0 && (
+                  <span style={{ fontSize: 10, color: '#22d3ee' }}>({project.annotations.length})</span>
+                )}
               </div>
               <div className="row" style={{ height: 26, fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                <span style={{ color: '#34d399', fontSize: 12, lineHeight: 1 }}>♪</span> AI 配音
+                <span style={{ color: '#34d399', fontSize: 12, lineHeight: 1 }}>♪</span> 配音
+                {(project.audioClips?.length ?? 0) > 0 && (
+                  <span style={{ fontSize: 10, color: '#34d399' }}>({project.audioClips!.length})</span>
+                )}
               </div>
             </div>
 
@@ -597,19 +612,55 @@ export const MultiTrackTimeline: React.FC<MultiTrackTimelineProps> = ({
                   overflow: 'visible',
                 }}
               >
+                {/* Poster Cover Block */}
+                {coverMs > 0 && (
+                  <div
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSeekOutput(Math.round(coverMs * 0.5));
+                      onFocusPackaging?.();
+                    }}
+                    title={`视频封面页 (${(coverMs / 1000).toFixed(2)}s) — 点击预览与编辑`}
+                    style={{
+                      position: 'absolute',
+                      left: toPct(0),
+                      width: `${Math.max(1.8, (coverMs / totalOutMs) * 100)}%`,
+                      top: 2,
+                      bottom: 2,
+                      borderRadius: 6,
+                      background: 'linear-gradient(135deg, rgba(244, 63, 94, 0.52), rgba(245, 158, 11, 0.42))',
+                      border: '1px solid rgba(251, 191, 36, 0.78)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      padding: '0 4px',
+                      fontSize: 10,
+                      fontWeight: 600,
+                      color: '#fef3c7',
+                      overflow: 'hidden',
+                      whiteSpace: 'nowrap',
+                      cursor: 'pointer',
+                      zIndex: 5,
+                    }}
+                  >
+                    封面
+                  </div>
+                )}
+
                 {/* Intro Card Block */}
                 {introMs > 0 && (
                   <div
                     onPointerDown={(e) => e.stopPropagation()}
                     onClick={(e) => {
                       e.stopPropagation();
-                      onSeekOutput(Math.round(introMs * 0.45));
+                      onSeekOutput(Math.round(coverMs + introMs * 0.45));
                       onFocusPackaging?.();
                     }}
-                    title={`片头封面 (${(introMs / 1000).toFixed(1)}s) — 点击预览与编辑`}
+                    title={`片头卡片 (${(introMs / 1000).toFixed(1)}s) — 点击预览与编辑`}
                     style={{
                       position: 'absolute',
-                      left: toPct(0),
+                      left: toPct(coverMs),
                       width: `${Math.max(2, (introMs / totalOutMs) * 100)}%`,
                       top: 2,
                       bottom: 2,
@@ -645,7 +696,7 @@ export const MultiTrackTimeline: React.FC<MultiTrackTimelineProps> = ({
                       }}
                       style={{
                         position: 'absolute',
-                        left: toPct(r.outStart + introMs),
+                        left: toPct(r.outStart + leadInMs),
                         width: `${Math.max(1.5, widthPct)}%`,
                         top: 2,
                         bottom: 2,
@@ -685,13 +736,13 @@ export const MultiTrackTimeline: React.FC<MultiTrackTimelineProps> = ({
                     onPointerDown={(e) => e.stopPropagation()}
                     onClick={(e) => {
                       e.stopPropagation();
-                      onSeekOutput(Math.round(introMs + mainMs + outroMs * 0.45));
+                      onSeekOutput(Math.round(leadInMs + mainMs + outroMs * 0.45));
                       onFocusPackaging?.();
                     }}
                     title={`片尾 CTA 卡 (${(outroMs / 1000).toFixed(1)}s) — 点击预览与编辑`}
                     style={{
                       position: 'absolute',
-                      left: toPct(introMs + mainMs),
+                      left: toPct(leadInMs + mainMs),
                       width: `${Math.max(2, (outroMs / totalOutMs) * 100)}%`,
                       top: 2,
                       bottom: 2,
@@ -727,7 +778,7 @@ export const MultiTrackTimeline: React.FC<MultiTrackTimelineProps> = ({
                       className="idle-stripe-overlay"
                       style={{
                         position: 'absolute',
-                        left: toPct(rg.outStart + introMs),
+                        left: toPct(rg.outStart + leadInMs),
                         width: `${Math.max(2.5, ((rg.outEnd - rg.outStart) / totalOutMs) * 100)}%`,
                         top: 2,
                         bottom: 2,
@@ -802,8 +853,8 @@ export const MultiTrackTimeline: React.FC<MultiTrackTimelineProps> = ({
                   const isSelected = selection?.kind === 'zoom' && selection.id === z.id;
                   const isDragging = blockDrag?.kind === 'zoom' && blockDrag.id === z.id;
                   return ranges.map((rg, i) => {
-                    const outStart = isDragging && i === 0 ? blockDrag.previewOutStart : rg.outStart + introMs;
-                    const outEnd = isDragging && i === 0 ? blockDrag.previewOutEnd : rg.outEnd + introMs;
+                    const outStart = isDragging && i === 0 ? blockDrag.previewOutStart : rg.outStart + leadInMs;
+                    const outEnd = isDragging && i === 0 ? blockDrag.previewOutEnd : rg.outEnd + leadInMs;
                     return (
                       <div
                         key={`${z.id}_${i}`}
@@ -862,8 +913,8 @@ export const MultiTrackTimeline: React.FC<MultiTrackTimelineProps> = ({
                   const isSelected = selection?.kind === 'caption' && selection.id === c.id;
                   const isDragging = blockDrag?.kind === 'caption' && blockDrag.id === c.id;
                   return ranges.map((rg, i) => {
-                    const outStart = isDragging && i === 0 ? blockDrag.previewOutStart : rg.outStart + introMs;
-                    const outEnd = isDragging && i === 0 ? blockDrag.previewOutEnd : rg.outEnd + introMs;
+                    const outStart = isDragging && i === 0 ? blockDrag.previewOutStart : rg.outStart + leadInMs;
+                    const outEnd = isDragging && i === 0 ? blockDrag.previewOutEnd : rg.outEnd + leadInMs;
                     return (
                       <div
                         key={`${c.id}_${i}`}
@@ -924,8 +975,8 @@ export const MultiTrackTimeline: React.FC<MultiTrackTimelineProps> = ({
                   const isSelected = selection?.kind === 'annotation' && selection.id === a.id;
                   const isDragging = blockDrag?.kind === 'annotation' && blockDrag.id === a.id;
                   return ranges.map((rg, i) => {
-                    const outStart = isDragging && i === 0 ? blockDrag.previewOutStart : rg.outStart + introMs;
-                    const outEnd = isDragging && i === 0 ? blockDrag.previewOutEnd : rg.outEnd + introMs;
+                    const outStart = isDragging && i === 0 ? blockDrag.previewOutStart : rg.outStart + leadInMs;
+                    const outEnd = isDragging && i === 0 ? blockDrag.previewOutEnd : rg.outEnd + leadInMs;
                     return (
                       <div
                         key={`${a.id}_${i}`}
@@ -979,8 +1030,8 @@ export const MultiTrackTimeline: React.FC<MultiTrackTimelineProps> = ({
                 }}
               >
                 {(project.audioClips ?? []).map((ac) => {
-                  const outStart = ac.startMs + introMs;
-                  const outEnd = ac.startMs + ac.durationMs + introMs;
+                  const outStart = ac.startMs + leadInMs;
+                  const outEnd = ac.startMs + ac.durationMs + leadInMs;
                   return (
                     <div
                       key={ac.id}

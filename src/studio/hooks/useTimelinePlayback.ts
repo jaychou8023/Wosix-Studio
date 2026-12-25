@@ -53,16 +53,17 @@ export function useTimelinePlayback(
   useEffect(() => {
     const mixer = audioMixerRef.current;
     if (!mixer) return;
+    const leadInMs = timing.coverMs + timing.introMs;
     if (isPlaying && project?.audioClips?.length) {
       const shiftedClips =
-        timing.introMs > 0
-          ? project.audioClips.map((c) => ({ ...c, startMs: c.startMs + timing.introMs }))
+        leadInMs > 0
+          ? project.audioClips.map((c) => ({ ...c, startMs: c.startMs + leadInMs }))
           : project.audioClips;
       mixer.startPlayback(shiftedClips, outputTimeMs).catch(() => {});
     } else {
       mixer.stopAll();
     }
-  }, [isPlaying, project?.audioClips, timing.introMs]);
+  }, [isPlaying, project?.audioClips, timing.coverMs, timing.introMs]);
 
   // Serialized non-blocking seek scheduler: never interrupts an in-flight decode
   const scheduleVideoSeek = useCallback(
@@ -94,13 +95,14 @@ export function useTimelinePlayback(
     (outMs: number) => {
       if (!timelineMapper) return;
       const clamped = Math.min(timing.totalMs, Math.max(0, outMs));
+      const leadInMs = timing.coverMs + timing.introMs;
       setOutputTimeMs(clamped);
-      if (clamped >= timing.introMs && clamped < timing.introMs + timing.mainMs) {
-        const mapped = timelineMapper.outputToSource(clamped - timing.introMs);
+      if (clamped >= leadInMs && clamped < leadInMs + timing.mainMs) {
+        const mapped = timelineMapper.outputToSource(clamped - leadInMs);
         if (mapped) {
           scheduleVideoSeek(mapped.sourceMs / 1000);
         }
-      } else if (clamped < timing.introMs) {
+      } else if (clamped < leadInMs) {
         const mapped = timelineMapper.outputToSource(0);
         if (mapped) {
           scheduleVideoSeek(mapped.sourceMs / 1000);
@@ -116,12 +118,13 @@ export function useTimelinePlayback(
     pendingSeekSecRef.current = null;
   }, []);
 
-  // Playback loop synchronized with Intro -> Main (TimelineMapper) -> Outro
+  // Playback loop synchronized with Cover -> Intro -> Main (TimelineMapper) -> Outro
   useEffect(() => {
     if (!isPlaying || !project || !videoRef.current) return;
     const video = videoRef.current;
     const mapper = new TimelineMapper(project.clips);
-    const { introMs, mainMs, totalMs } = getProjectTiming(project);
+    const { coverMs, introMs, mainMs, totalMs } = getProjectTiming(project);
+    const leadInMs = coverMs + introMs;
     let lastPerf = performance.now();
     let currentOut = outputTimeMs;
     if (currentOut >= totalMs) currentOut = 0;
@@ -129,10 +132,20 @@ export function useTimelinePlayback(
     const syncVideoAtMainTime = (mainOutMs: number) => {
       const mapped = mapper.outputToSource(mainOutMs);
       if (!mapped) return;
+      const effectiveSourceMs = mapped.isHolding
+        ? Math.max(mapped.clip.sourceStartMs, mapped.clip.sourceEndMs - 1)
+        : mapped.sourceMs;
+      const expectedSec = effectiveSourceMs / 1000;
+      if (mapped.isHolding) {
+        if (!video.paused) video.pause();
+        if (Math.abs(video.currentTime - expectedSec) > 0.04) {
+          video.currentTime = expectedSec;
+        }
+        return;
+      }
       if (Math.abs(video.playbackRate - mapped.clip.speed) > 0.05) {
         video.playbackRate = mapped.clip.speed;
       }
-      const expectedSec = mapped.sourceMs / 1000;
       if (video.paused) {
         video.currentTime = expectedSec;
         video.play().catch(() => {});
@@ -141,10 +154,10 @@ export function useTimelinePlayback(
       }
     };
 
-    if (currentOut < introMs || currentOut >= introMs + mainMs) {
+    if (currentOut < leadInMs || currentOut >= leadInMs + mainMs) {
       video.pause();
     } else {
-      syncVideoAtMainTime(currentOut - introMs);
+      syncVideoAtMainTime(currentOut - leadInMs);
     }
 
     const tick = (now: number) => {
@@ -159,10 +172,10 @@ export function useTimelinePlayback(
         return;
       }
 
-      if (currentOut < introMs) {
+      if (currentOut < leadInMs) {
         if (!video.paused) video.pause();
-      } else if (currentOut < introMs + mainMs) {
-        syncVideoAtMainTime(currentOut - introMs);
+      } else if (currentOut < leadInMs + mainMs) {
+        syncVideoAtMainTime(currentOut - leadInMs);
       } else {
         if (!video.paused) video.pause();
       }

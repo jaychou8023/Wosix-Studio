@@ -8,9 +8,17 @@ import {
 import { GifExportOptions, RecordingSessionRecord } from '../shared/types';
 import { ensureProjectAssetsLoaded } from './asset-cache';
 import { createExportAudioTrack } from './audio-mixer';
-import { renderIntroCard, renderOutroCard } from './card-renderer';
+import { renderCoverCard, renderIntroCard, renderOutroCard } from './card-renderer';
 import { renderProjectFrame, resolveCanvasDimensions } from './project-renderer';
 import { getAudioBlob } from './storage';
+
+export interface ExportProgressInfo {
+  percent: number;
+  phase: 'cover' | 'intro' | 'main' | 'outro' | 'audio' | 'mux';
+  etaSec?: number;
+  currentFrame?: number;
+  totalFrames?: number;
+}
 
 /**
  * Dynamically selects ordered H.264 (AVC) codec profile/level strings based on target resolution.
@@ -69,7 +77,11 @@ function pickExportMimeType(preferred: 'auto' | 'mp4' | 'webm' = 'auto', withAud
 }
 
 async function seekVideo(video: HTMLVideoElement, timeSec: number): Promise<void> {
-  const target = Math.max(0, timeSec);
+  const maxSec =
+    Number.isFinite(video.duration) && video.duration > 0
+      ? Math.max(0, video.duration - 0.005)
+      : Number.POSITIVE_INFINITY;
+  const target = Math.min(Math.max(0, timeSec), maxSec);
   if (Math.abs(video.currentTime - target) < 0.015) {
     return;
   }
@@ -86,6 +98,69 @@ async function seekVideo(video: HTMLVideoElement, timeSec: number): Promise<void
     video.addEventListener('seeked', done, { once: true });
     video.currentTime = target;
   });
+}
+
+/**
+ * Creates a detached, offscreen-visible <video> element from session.videoBlob so export
+ * never fights the Studio preview player or gets throttled by Chromium's display:none decoder.
+ */
+async function createDetachedExportVideo(
+  fallbackVideo: HTMLVideoElement,
+  videoBlob?: Blob
+): Promise<{ video: HTMLVideoElement; cleanup: () => void }> {
+  if (typeof document === 'undefined' || !videoBlob || videoBlob.size === 0) {
+    return { video: fallbackVideo, cleanup: () => {} };
+  }
+
+  const url = URL.createObjectURL(videoBlob);
+  const el = document.createElement('video');
+  el.muted = true;
+  el.playsInline = true;
+  el.preload = 'auto';
+  el.style.position = 'fixed';
+  el.style.left = '-9999px';
+  el.style.top = '-9999px';
+  el.style.width = '2px';
+  el.style.height = '2px';
+  el.style.opacity = '0.001';
+  el.style.pointerEvents = 'none';
+  el.src = url;
+  document.body.appendChild(el);
+
+  const cleanup = () => {
+    try {
+      el.pause();
+      el.removeAttribute('src');
+      el.load();
+      el.remove();
+    } catch {
+      // ignore
+    }
+    URL.revokeObjectURL(url);
+  };
+
+  const loaded = await new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      el.removeEventListener('loadeddata', onReady);
+      el.removeEventListener('error', onErr);
+      window.clearTimeout(timer);
+      resolve(ok);
+    };
+    const onReady = () => finish(true);
+    const onErr = () => finish(false);
+    const timer = window.setTimeout(() => finish(el.readyState >= 2), 4000);
+    el.addEventListener('loadeddata', onReady, { once: true });
+    el.addEventListener('error', onErr, { once: true });
+  });
+
+  if (!loaded) {
+    cleanup();
+    return { video: fallbackVideo, cleanup: () => {} };
+  }
+  return { video: el, cleanup };
 }
 
 async function resolveSupportedAvcConfig(
@@ -111,6 +186,7 @@ async function resolveSupportedAvcConfig(
         framerate: fps,
         hardwareAcceleration,
         latencyMode: 'quality',
+        bitrateMode: 'variable',
       };
       try {
         const support = await VideoEncoder.isConfigSupported(cfg);
@@ -118,7 +194,24 @@ async function resolveSupportedAvcConfig(
           return cfg;
         }
       } catch {
-        // try next codec profile
+        // retry without bitrateMode in case browser rejects it
+        try {
+          const fallbackCfg: VideoEncoderConfig = {
+            codec,
+            width,
+            height,
+            bitrate,
+            framerate: fps,
+            hardwareAcceleration,
+            latencyMode: 'quality',
+          };
+          const support = await VideoEncoder.isConfigSupported(fallbackCfg);
+          if (support.supported) {
+            return fallbackCfg;
+          }
+        } catch {
+          // try next codec profile
+        }
       }
     }
   }
@@ -160,7 +253,7 @@ async function renderSyncedAudioBuffer(
 
   const timing = getProjectTiming(project);
   const totalOutSec = timing.totalMs / 1000;
-  const introSec = timing.introMs / 1000;
+  const introSec = (timing.coverMs + timing.introMs) / 1000;
   if (totalOutSec <= 0.02) return null;
 
   const decodeCtx = new OfflineAudioContext(2, 1, sampleRate);
@@ -225,7 +318,7 @@ async function renderSyncedAudioBuffer(
         gain.connect(offline.destination);
         srcNode.start(outCursorSec, srcStartSec, srcDur);
       }
-      outCursorSec += Math.max(0, outDur);
+      outCursorSec += Math.max(0, outDur) + Math.max(0, (clip.holdEndMs ?? 0) / 1000);
     }
   }
 
@@ -346,6 +439,7 @@ async function exportWithWebCodecs(params: {
   audioBuffer: AudioBuffer | null;
   audioConfig: AudioEncoderConfig | null;
   onProgress?: (percent: number) => void;
+  onDetailProgress?: (info: ExportProgressInfo) => void;
 }): Promise<{ blob: Blob; mimeType: string; engine: 'webcodecs'; hasAudio: boolean }> {
   const {
     video,
@@ -358,6 +452,7 @@ async function exportWithWebCodecs(params: {
     audioBuffer,
     audioConfig,
     onProgress,
+    onDetailProgress,
   } = params;
   const timing = getProjectTiming(project);
   const totalOutMs = Math.max(1, timing.totalMs);
@@ -389,22 +484,62 @@ async function exportWithWebCodecs(params: {
   });
 
   let encodeError: Error | null = null;
+  let dequeueResolver: (() => void) | null = null;
   const encoder = new VideoEncoder({
     output: (chunk, meta) => {
       muxer.addVideoChunk(chunk, meta);
     },
     error: (err) => {
       encodeError = err instanceof Error ? err : new Error(String(err));
+      if (dequeueResolver) {
+        const fn = dequeueResolver;
+        dequeueResolver = null;
+        fn();
+      }
     },
   });
+  encoder.ondequeue = () => {
+    if (dequeueResolver && encoder.encodeQueueSize <= 6) {
+      const fn = dequeueResolver;
+      dequeueResolver = null;
+      fn();
+    }
+  };
   encoder.configure(encoderConfig);
 
   const frameStepOutMs = 1000 / fps;
   const frameDurationUs = Math.round(1_000_000 / fps);
   const keyFrameInterval = Math.max(15, fps * 2);
+  const estimatedTotalFrames = Math.max(1, Math.ceil(totalOutMs / frameStepOutMs));
+  const exportStartedAt = performance.now();
   let frameIndex = 0;
   let emittedOutMs = 0;
   const videoProgressCap = includeAudio ? 88 : 96;
+
+  const emitProgress = (phase: ExportProgressInfo['phase'], overridePct?: number) => {
+    const pct =
+      overridePct !== undefined
+        ? overridePct
+        : Math.min(videoProgressCap, Math.round((emittedOutMs / totalOutMs) * videoProgressCap));
+    if (onProgress) onProgress(pct);
+    if (onDetailProgress) {
+      let etaSec: number | undefined;
+      if (pct >= 2 && pct < 100) {
+        const elapsedSec = (performance.now() - exportStartedAt) / 1000;
+        const frac = pct / 100;
+        etaSec = Math.max(0, Math.round((elapsedSec / frac) * (1 - frac)));
+      } else if (pct >= 100) {
+        etaSec = 0;
+      }
+      onDetailProgress({
+        percent: pct,
+        phase,
+        etaSec,
+        currentFrame: frameIndex,
+        totalFrames: estimatedTotalFrames,
+      });
+    }
+  };
 
   const pushCanvasFrame = async () => {
     if (encodeError) throw encodeError;
@@ -419,13 +554,22 @@ async function exportWithWebCodecs(params: {
     frameIndex += 1;
     emittedOutMs = frameIndex * frameStepOutMs;
 
-    if (encoder.encodeQueueSize > 8) {
+    if (encoder.encodeQueueSize > 12) {
       await new Promise<void>((resolve) => {
-        const check = () => {
-          if (encoder.encodeQueueSize <= 4 || encodeError) resolve();
-          else setTimeout(check, 6);
+        if (encoder.encodeQueueSize <= 6 || encodeError) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(fallbackTimer);
+          if (dequeueResolver === finish) dequeueResolver = null;
+          resolve();
         };
-        check();
+        dequeueResolver = finish;
+        const fallbackTimer = window.setTimeout(finish, 50);
       });
     }
   };
@@ -446,18 +590,33 @@ async function exportWithWebCodecs(params: {
     await pushCanvasFrame();
   };
 
+  // Phase 0: Cover / Poster Frame (static frame rendered ONCE, reused for all cover frames)
+  if (timing.coverMs > 0) {
+    renderCoverCard(ctx, width, height, project, 0);
+    for (let t = 0; t < timing.coverMs; t += frameStepOutMs) {
+      await pushCanvasFrame();
+      emitProgress('cover');
+    }
+  }
+
   // Phase 1: Intro Title Card
   if (timing.introMs > 0) {
     for (let t = 0; t < timing.introMs; t += frameStepOutMs) {
       renderIntroCard(ctx, width, height, project, t);
       await pushCanvasFrame();
-      if (onProgress) {
-        onProgress(Math.min(videoProgressCap, Math.round((emittedOutMs / totalOutMs) * videoProgressCap)));
-      }
+      emitProgress('intro');
     }
   }
 
-  // Phase 2: Main Video Clips
+  const ensureVideoSynced = async (targetSrcMs: number) => {
+    const driftMs = Math.abs(video.currentTime * 1000 - targetSrcMs);
+    if (driftMs > frameStepOutMs * 1.5 || video.readyState < 2) {
+      video.pause();
+      await seekVideo(video, targetSrcMs / 1000);
+    }
+  };
+
+  // Phase 2: Main Video Clips (safe 2.5x–4.0x accelerated decode with adaptive slowdown + single-seek resync)
   for (const clip of project.clips) {
     const clipSrcDuration = Math.max(0, clip.sourceEndMs - clip.sourceStartMs);
     if (clipSrcDuration < 20) continue;
@@ -471,7 +630,7 @@ async function exportWithWebCodecs(params: {
     await encodeCurrentVideoFrame(nextTargetSrcMs);
     nextTargetSrcMs += srcStepMs;
 
-    const decodeRate = Math.min(4.0, Math.max(2.0, clip.speed * 2.5));
+    let decodeRate = Math.min(4.0, Math.max(2.5, clip.speed * 2.5));
     video.muted = true;
     video.playbackRate = decodeRate;
 
@@ -485,6 +644,7 @@ async function exportWithWebCodecs(params: {
 
     if (startedPlayback) {
       let stalledCount = 0;
+      let overshootCount = 0;
       let lastMediaMs = clip.sourceStartMs;
 
       while (nextTargetSrcMs < clip.sourceEndMs) {
@@ -499,16 +659,27 @@ async function exportWithWebCodecs(params: {
           lastMediaMs = mediaMs;
         }
 
+        // Adaptive slowdown + single-seek resync on overshoot before falling back to deterministic seek
+        if (mediaMs - nextTargetSrcMs > srcStepMs * 3) {
+          overshootCount += 1;
+          if (overshootCount >= 3) {
+            break;
+          }
+          decodeRate = Math.max(1.5, Number((decodeRate * 0.7).toFixed(2)));
+          video.pause();
+          await seekVideo(video, nextTargetSrcMs / 1000);
+          video.playbackRate = decodeRate;
+          await video.play().catch(() => {});
+          lastMediaMs = nextTargetSrcMs;
+          continue;
+        }
+
         while (nextTargetSrcMs < clip.sourceEndMs && mediaMs + srcStepMs * 0.35 >= nextTargetSrcMs) {
           await encodeCurrentVideoFrame(nextTargetSrcMs);
           nextTargetSrcMs += srcStepMs;
         }
 
-        if (onProgress) {
-          onProgress(
-            Math.min(videoProgressCap, Math.round((emittedOutMs / totalOutMs) * videoProgressCap))
-          );
-        }
+        emitProgress('main');
 
         if (video.ended || mediaMs >= clip.sourceEndMs || stalledCount >= 6) {
           break;
@@ -517,9 +688,35 @@ async function exportWithWebCodecs(params: {
       video.pause();
     }
 
+    // Deterministic seek fallback for any remaining tail or overshot frames
     while (nextTargetSrcMs < clip.sourceEndMs) {
+      await ensureVideoSynced(nextTargetSrcMs);
       await encodeCurrentVideoFrame(nextTargetSrcMs);
       nextTargetSrcMs += srcStepMs;
+      emitProgress('main');
+    }
+
+    // Render freeze-frame holdEndMs ONCE and reuse canvas for all remaining hold frames
+    const holdMs = Math.max(0, clip.holdEndMs ?? 0);
+    if (holdMs >= frameStepOutMs * 0.5) {
+      const holdSourceMs = Math.max(clip.sourceStartMs, clip.sourceEndMs - 1);
+      video.pause();
+      await seekVideo(video, holdSourceMs / 1000);
+      renderProjectFrame(
+        ctx,
+        video,
+        srcW,
+        srcH,
+        project,
+        holdSourceMs,
+        session.events,
+        session.cursorTrack ?? [],
+        session.url
+      );
+      for (let h = 0; h < holdMs; h += frameStepOutMs) {
+        await pushCanvasFrame();
+        emitProgress('main');
+      }
     }
   }
 
@@ -528,9 +725,7 @@ async function exportWithWebCodecs(params: {
     for (let t = 0; t < timing.outroMs; t += frameStepOutMs) {
       renderOutroCard(ctx, width, height, project, t);
       await pushCanvasFrame();
-      if (onProgress) {
-        onProgress(Math.min(videoProgressCap, Math.round((emittedOutMs / totalOutMs) * videoProgressCap)));
-      }
+      emitProgress('outro');
     }
   }
 
@@ -540,12 +735,13 @@ async function exportWithWebCodecs(params: {
 
   // Encode synchronized AAC audio track when present
   if (includeAudio && audioBuffer && audioConfig) {
-    if (onProgress) onProgress(92);
+    emitProgress('audio', 92);
     await encodeAudioBufferToMuxer(audioBuffer, audioConfig, muxer);
   }
 
+  emitProgress('mux', 98);
   muxer.finalize();
-  if (onProgress) onProgress(100);
+  emitProgress('mux', 100);
 
   return {
     blob: new Blob([target.buffer], { type: 'video/mp4' }),
@@ -580,7 +776,7 @@ async function exportWithMediaRecorder(params: {
   canvas.height = height;
   const ctx = canvas.getContext('2d', { alpha: false })!;
 
-  const audioSetup = await createExportAudioTrack(project.audioClips ?? [], timing.introMs);
+  const audioSetup = await createExportAudioTrack(project.audioClips ?? [], timing.coverMs + timing.introMs);
   const hasAudio = Boolean(audioSetup.audioTrack);
   const mimeType = pickExportMimeType(format, hasAudio);
   const stream = canvas.captureStream(fps);
@@ -605,6 +801,27 @@ async function exportWithMediaRecorder(params: {
 
   try {
     let accumulatedOutMs = 0;
+
+    // Phase 0: Cover / Poster Frame
+    if (timing.coverMs > 0) {
+      renderCoverCard(ctx, width, height, project, 0);
+      const startPerf = performance.now();
+      await new Promise<void>((resolve) => {
+        const step = () => {
+          const elapsed = performance.now() - startPerf;
+          if (onProgress) {
+            onProgress(Math.min(99, Math.round(((accumulatedOutMs + elapsed) / totalOutMs) * 99)));
+          }
+          if (elapsed >= timing.coverMs) {
+            resolve();
+            return;
+          }
+          requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      });
+      accumulatedOutMs += timing.coverMs;
+    }
 
     // Phase 1: Intro Card
     if (timing.introMs > 0) {
@@ -670,6 +887,41 @@ async function exportWithMediaRecorder(params: {
 
       video.pause();
       accumulatedOutMs += clipOutMs;
+
+      const holdMs = Math.max(0, clip.holdEndMs ?? 0);
+      if (holdMs >= 20) {
+        const holdSourceMs = Math.max(clip.sourceStartMs, clip.sourceEndMs - 1);
+        await seekVideo(video, holdSourceMs / 1000);
+        const holdStart = performance.now();
+        await new Promise<void>((resolve) => {
+          const step = () => {
+            const elapsed = performance.now() - holdStart;
+            renderProjectFrame(
+              ctx,
+              video,
+              srcW,
+              srcH,
+              project,
+              holdSourceMs,
+              session.events,
+              session.cursorTrack ?? [],
+              session.url
+            );
+            if (onProgress) {
+              onProgress(
+                Math.min(99, Math.round(((accumulatedOutMs + elapsed) / totalOutMs) * 99))
+              );
+            }
+            if (elapsed >= holdMs) {
+              resolve();
+              return;
+            }
+            requestAnimationFrame(step);
+          };
+          requestAnimationFrame(step);
+        });
+        accumulatedOutMs += holdMs;
+      }
     }
 
     // Phase 3: Outro Card
@@ -712,25 +964,45 @@ export async function exportProjectToVideo(params: {
   maxWidth?: number;
   format?: 'auto' | 'mp4' | 'webm';
   onProgress?: (percent: number) => void;
+  onDetailProgress?: (info: ExportProgressInfo) => void;
 }): Promise<{ blob: Blob; mimeType: string; engine: 'webcodecs' | 'mediarecorder'; hasAudio: boolean }> {
-  const { video, session, project, fps = 30, maxWidth = 1920, format = 'auto', onProgress } = params;
+  const {
+    video,
+    session,
+    project,
+    fps = 30,
+    maxWidth = 1920,
+    format = 'auto',
+    onProgress,
+    onDetailProgress,
+  } = params;
   const timing = getProjectTiming(project);
   if (timing.totalMs <= 0) {
     throw new Error('No clips available to export');
   }
 
-  // Ensure wallpapers, custom background, logo, and custom QR are decoded before first frame
+  // Ensure wallpapers, custom background, cover image, logo, and custom QR are decoded before first frame
   await ensureProjectAssetsLoaded(project);
+
+  const detached = await createDetachedExportVideo(video, session.videoBlob);
+  const exportVideo = detached.video;
+  const usingFallback = exportVideo === video;
 
   const rawDims = resolveCanvasDimensions(
     project.style.aspectRatio,
-    video.videoWidth || session.width || 1280,
-    video.videoHeight || session.height || 720,
+    exportVideo.videoWidth || video.videoWidth || session.width || 1280,
+    exportVideo.videoHeight || video.videoHeight || session.height || 720,
     maxWidth
   );
   const width = makeEven(rawDims.width);
   const height = makeEven(rawDims.height);
-  const bitrate = Math.round((session.config.bitrateMbps || 8) * 1_000_000);
+  const bitrateFloor =
+    width > 1920 || height > 1080
+      ? 22_000_000
+      : width > 1280 || height > 720
+        ? 14_000_000
+        : 8_000_000;
+  const bitrate = Math.max(Math.round((session.config.bitrateMbps || 14) * 1_000_000), bitrateFloor);
 
   const prevPaused = video.paused;
   const prevRate = video.playbackRate;
@@ -760,7 +1032,7 @@ export async function exportProjectToVideo(params: {
         if (!needsAudioButNoAac) {
           try {
             return await exportWithWebCodecs({
-              video,
+              video: exportVideo,
               session,
               project,
               fps,
@@ -771,6 +1043,7 @@ export async function exportProjectToVideo(params: {
               audioBuffer,
               audioConfig,
               onProgress,
+              onDetailProgress,
             });
           } catch (err) {
             console.warn('[Wosix Studio] WebCodecs export failed, falling back to MediaRecorder:', err);
@@ -780,7 +1053,7 @@ export async function exportProjectToVideo(params: {
     }
 
     return await exportWithMediaRecorder({
-      video,
+      video: exportVideo,
       session,
       project,
       fps,
@@ -791,11 +1064,14 @@ export async function exportProjectToVideo(params: {
       onProgress,
     });
   } finally {
-    video.pause();
-    video.playbackRate = prevRate || 1;
-    video.muted = prevMuted;
-    video.currentTime = prevTime;
-    if (!prevPaused) video.play().catch(() => {});
+    detached.cleanup();
+    if (usingFallback) {
+      video.pause();
+      video.playbackRate = prevRate || 1;
+      video.muted = prevMuted;
+      video.currentTime = prevTime;
+      if (!prevPaused) video.play().catch(() => {});
+    }
   }
 }
 
@@ -855,24 +1131,30 @@ export async function exportProjectToGif(params: {
     delayMs: number;
   }> = [];
 
+  const leadInMs = timing.coverMs + timing.introMs;
   video.pause();
   for (let i = 0; i < timestampsOut.length; i++) {
     const outT = timestampsOut[i];
-    if (timing.introMs > 0 && outT < timing.introMs) {
-      renderIntroCard(ctx, canvas.width, canvas.height, project, outT);
-    } else if (timing.outroMs > 0 && outT >= timing.introMs + timing.mainMs) {
-      renderOutroCard(ctx, canvas.width, canvas.height, project, outT - timing.introMs - timing.mainMs);
+    if (timing.coverMs > 0 && outT < timing.coverMs) {
+      renderCoverCard(ctx, canvas.width, canvas.height, project, outT);
+    } else if (timing.introMs > 0 && outT < leadInMs) {
+      renderIntroCard(ctx, canvas.width, canvas.height, project, outT - timing.coverMs);
+    } else if (timing.outroMs > 0 && outT >= leadInMs + timing.mainMs) {
+      renderOutroCard(ctx, canvas.width, canvas.height, project, outT - leadInMs - timing.mainMs);
     } else {
-      const mapped = mapper.outputToSource(Math.max(0, outT - timing.introMs));
+      const mapped = mapper.outputToSource(Math.max(0, outT - leadInMs));
       if (!mapped) continue;
-      await seekVideo(video, mapped.sourceMs / 1000);
+      const effectiveSourceMs = mapped.isHolding
+        ? Math.max(mapped.clip.sourceStartMs, mapped.clip.sourceEndMs - 1)
+        : mapped.sourceMs;
+      await seekVideo(video, effectiveSourceMs / 1000);
       renderProjectFrame(
         ctx,
         video,
         srcW,
         srcH,
         project,
-        mapped.sourceMs,
+        effectiveSourceMs,
         session.events,
         session.cursorTrack ?? [],
         session.url

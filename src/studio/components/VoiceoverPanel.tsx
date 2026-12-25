@@ -37,6 +37,11 @@ import {
   saveTtsConfig,
 } from '../../core/storage';
 import {
+  alignClipsAndAudioForVoiceover,
+  prepareVoiceoverQueue,
+  SynthesizedVoiceoverInput,
+} from '../../core/voiceover-sync';
+import {
   AudioClip,
   DEFAULT_TTS_CONFIG,
   EditProject,
@@ -51,6 +56,7 @@ interface VoiceoverPanelProps {
   project: EditProject | null;
   currentOutputMs: number;
   onUpdateAudioClips: (nextClips: AudioClip[], undoLabel: string) => void;
+  onUpdateProject?: (updater: (prev: EditProject) => EditProject, label?: string) => void;
   onSeekOutput: (outputMs: number) => void;
   onNotify: (msg: string) => void;
 }
@@ -61,13 +67,14 @@ export const VoiceoverPanel: React.FC<VoiceoverPanelProps> = ({
   project,
   currentOutputMs,
   onUpdateAudioClips,
+  onUpdateProject,
   onSeekOutput,
   onNotify,
 }) => {
   const [ttsConfig, setTtsConfig] = useState<TtsConfig>(DEFAULT_TTS_CONFIG);
   const [voices, setVoices] = useState<string[]>(['voice_01']);
   const [builtinVoices, setBuiltinVoices] = useState<string[]>(['voice_01']);
-  const [browserVoiceLabels, setBrowserVoiceLabels] = useState<Record<string, string>>({});
+  const [browserVoiceLabels, setBrowserVoiceLabels] = useState<Map<string, string>>(new Map());
   const [loadingVoices, setLoadingVoices] = useState(false);
 
   // Voice cloning state (IndexTTS2 only)
@@ -81,6 +88,7 @@ export const VoiceoverPanel: React.FC<VoiceoverPanelProps> = ({
   const [singleText, setSingleText] = useState('');
   const [synthesizing, setSynthesizing] = useState(false);
   const [batchProgress, setBatchProgress] = useState<string | null>(null);
+  const [autoFitVideo, setAutoFitVideo] = useState(true);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const micStateRef = useRef<{
@@ -93,7 +101,7 @@ export const VoiceoverPanel: React.FC<VoiceoverPanelProps> = ({
 
   const activeProvider: TtsProvider = resolveTtsProvider(ttsConfig);
   const providerMeta = TTS_PROVIDER_META[activeProvider];
-  const presetLabelMap = Object.fromEntries(
+  const presetLabelMap = new Map<string, string>(
     providerMeta.presetVoices.map((item) => [item.id, item.label])
   );
 
@@ -102,8 +110,8 @@ export const VoiceoverPanel: React.FC<VoiceoverPanelProps> = ({
     if (provider === 'browser') {
       const list = listBrowserVoices();
       const ids = list.map((v) => v.id);
-      const labels: Record<string, string> = {};
-      for (const v of list) labels[v.id] = v.label;
+      const labels = new Map<string, string>();
+      for (const v of list) labels.set(v.id, v.label);
       setBrowserVoiceLabels(labels);
       setVoices(ids);
       setBuiltinVoices(ids);
@@ -151,8 +159,8 @@ export const VoiceoverPanel: React.FC<VoiceoverPanelProps> = ({
         setTtsConfig((current) => {
           if (resolveTtsProvider(current) === 'browser') {
             const list = listBrowserVoices();
-            const labels: Record<string, string> = {};
-            for (const v of list) labels[v.id] = v.label;
+            const labels = new Map<string, string>();
+            for (const v of list) labels.set(v.id, v.label);
             setBrowserVoiceLabels(labels);
             setVoices(list.map((v) => v.id));
             setBuiltinVoices(list.map((v) => v.id));
@@ -388,21 +396,24 @@ export const VoiceoverPanel: React.FC<VoiceoverPanelProps> = ({
 
   const handleBatchFromCaptions = async () => {
     if (!project) return;
-    if (!project.captions.length) {
-      onNotify('当前没有字幕轨，请先在「AI精剪」中生成步骤字幕');
+    const baseProject: EditProject = {
+      ...project,
+      clips: project.clips.map((c) => ({ ...c, holdEndMs: undefined })),
+    };
+    const queue = prepareVoiceoverQueue(baseProject);
+    if (!queue.length) {
+      onNotify('当前没有可配音的有效字幕，请先在「字幕」或「AI精剪」中生成');
       return;
     }
     setSynthesizing(true);
     try {
-      const mapper = new TimelineMapper(project.clips);
-      const generated: AudioClip[] = [];
-      let prevEndMs = 0;
+      const synthesized: SynthesizedVoiceoverInput[] = [];
 
-      for (let i = 0; i < project.captions.length; i++) {
-        const cap = project.captions[i];
-        setBatchProgress(`正在生成 ${i + 1} / ${project.captions.length} ...`);
+      for (let i = 0; i < queue.length; i++) {
+        const item = queue[i];
+        setBatchProgress(`正在生成 ${i + 1} / ${queue.length} ...`);
         const res = await createSpeechClipData(ttsConfig, {
-          input: cap.text,
+          input: item.text,
           voice: ttsConfig.defaultVoice,
           speed: ttsConfig.speed ?? 1.0,
         });
@@ -414,33 +425,47 @@ export const VoiceoverPanel: React.FC<VoiceoverPanelProps> = ({
           await saveAudioBlob(blobKey, res.blob);
         }
 
-        const mappedStart = mapper.sourceToOutput(cap.startMs) ?? prevEndMs;
-        const startMs = Math.max(prevEndMs + 120, Math.round(mappedStart));
-        prevEndMs = startMs + res.durationMs;
-
-        generated.push({
+        synthesized.push({
           id,
-          startMs,
+          sourceMs: item.sourceMs,
+          targetOutputMs: item.outputStartMs,
           durationMs: res.durationMs,
-          text: cap.text,
+          text: item.text,
           voice: res.voice,
           audioBlobKey: blobKey,
           volume: 1.0,
           peaks: res.peaks,
-          linkedCaptionId: cap.id,
+          linkedCaptionId: item.captionId,
           aiGenerated: true,
           provider: res.provider,
           browserPreview: res.mode === 'browser-preview' ? true : undefined,
         });
       }
 
-      onUpdateAudioClips(generated, `按字幕批量生成 ${generated.length} 条配音`);
-      if (activeProvider === 'browser') {
-        onNotify(
-          `已生成 ${generated.length} 条浏览器原生预览朗读（播放时同步朗读，导出 MP4 不混入）`
+      const aligned = alignClipsAndAudioForVoiceover(baseProject, synthesized, autoFitVideo);
+      if (autoFitVideo && onUpdateProject) {
+        onUpdateProject(
+          (prev) => ({
+            ...prev,
+            clips: aligned.clips,
+            audioClips: aligned.audioClips,
+          }),
+          `按字幕批量生成 ${aligned.audioClips.length} 条配音（自动画面定格对齐）`
         );
       } else {
-        onNotify(`已完成 ${generated.length} 条字幕语音合成并排布到配音轨`);
+        onUpdateAudioClips(aligned.audioClips, `按字幕批量生成 ${aligned.audioClips.length} 条配音`);
+      }
+
+      const holdSuffix =
+        autoFitVideo && aligned.totalHoldAddedMs > 0
+          ? `，已自动定格延展画面 +${(aligned.totalHoldAddedMs / 1000).toFixed(1)}s`
+          : '';
+      if (activeProvider === 'browser') {
+        onNotify(
+          `已生成 ${aligned.audioClips.length} 条浏览器原生预览朗读${holdSuffix}（仅预览，导出 MP4 不混入）`
+        );
+      } else {
+        onNotify(`已完成 ${aligned.audioClips.length} 条字幕语音合成${holdSuffix}`);
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '批量配音失败');
@@ -472,6 +497,9 @@ export const VoiceoverPanel: React.FC<VoiceoverPanelProps> = ({
   const audioClips = project?.audioClips ?? [];
   const hasBrowserPreviewClips = audioClips.some((c) => c.browserPreview);
   const currentSpeed = ttsConfig.speed ?? 1.0;
+  const cleanQueueCount = project ? prepareVoiceoverQueue(project).length : 0;
+  const totalVideoMs = project ? new TimelineMapper(project.clips).getTotalOutputDurationMs() : 0;
+  const voiceEndMs = audioClips.reduce((m, c) => Math.max(m, c.startMs + c.durationMs), 0);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -704,8 +732,8 @@ export const VoiceoverPanel: React.FC<VoiceoverPanelProps> = ({
             const active = ttsConfig.defaultVoice === v;
             const displayLabel =
               activeProvider === 'browser'
-                ? browserVoiceLabels[v] || v
-                : presetLabelMap[v] || v;
+                ? browserVoiceLabels.get(v) ?? v
+                : presetLabelMap.get(v) ?? v;
             return (
               <div
                 key={v}
@@ -845,6 +873,27 @@ export const VoiceoverPanel: React.FC<VoiceoverPanelProps> = ({
 
       {/* One-Click Batch & Single Synthesis */}
       <div className="ego-card" style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: 10 }}>
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            fontSize: 11,
+            color: '#cbd5e1',
+            cursor: 'pointer',
+            userSelect: 'none',
+          }}
+          title="当配音长于当前画面间隔时，在切场前自动插入定格延展，确保声音与画面严格同步且不被截断"
+        >
+          <input
+            type="checkbox"
+            checked={autoFitVideo}
+            onChange={(e) => setAutoFitVideo(e.target.checked)}
+            style={{ width: 13, height: 13, margin: 0 }}
+          />
+          <span>画面自动定格匹配配音时长</span>
+        </label>
+
         <button
           className="primary"
           disabled={!project || synthesizing}
@@ -854,8 +903,8 @@ export const VoiceoverPanel: React.FC<VoiceoverPanelProps> = ({
           <Wand2 size={13} />
           {batchProgress ||
             (activeProvider === 'browser'
-              ? `按字幕轨生成预览朗读 (${project?.captions.length ?? 0}条)`
-              : `按字幕轨一键生成全程配音 (${project?.captions.length ?? 0}条)`)}
+              ? `按字幕轨生成预览朗读 (${cleanQueueCount}条)`
+              : `按字幕轨一键生成全程配音 (${cleanQueueCount}条)`)}
         </button>
 
         <div style={{ display: 'flex', gap: 6 }}>
@@ -884,7 +933,7 @@ export const VoiceoverPanel: React.FC<VoiceoverPanelProps> = ({
         <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
           <div className="between">
             <span className="muted" style={{ fontSize: 11 }}>
-              已生成配音片段 ({audioClips.length})
+              已生成配音 ({audioClips.length}) · {(voiceEndMs / 1000).toFixed(1)}s / 视频 {(totalVideoMs / 1000).toFixed(1)}s
             </span>
             {hasBrowserPreviewClips && (
               <span style={{ fontSize: 10, color: '#fbbf24' }}>含仅预览片段</span>

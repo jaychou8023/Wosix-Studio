@@ -227,7 +227,26 @@ export function renderIntroCard(
   const slideOffset = (1 - enterProgress) * Math.round(outHeight * 0.025);
 
   ctx.save();
-  drawCanvasBackground(ctx, style, outWidth, outHeight);
+  const coverBackdrop = style.cover;
+  let drewCoverBackdrop = false;
+  if (
+    coverBackdrop?.enabled &&
+    coverBackdrop.mode === 'intro-backdrop' &&
+    coverBackdrop.imageAssetKey
+  ) {
+    const key = brandAssetCacheKey(coverBackdrop.imageAssetKey);
+    const img = getCachedImage(key);
+    if (img) {
+      const prepared = getPreparedBackgroundCanvas(key, img, 18, outWidth, outHeight);
+      if (prepared) {
+        ctx.drawImage(prepared, 0, 0, outWidth, outHeight);
+        drewCoverBackdrop = true;
+      }
+    }
+  }
+  if (!drewCoverBackdrop) {
+    drawCanvasBackground(ctx, style, outWidth, outHeight);
+  }
 
   // Subtle dark gradient veil + centered radial spotlight so typography always pops
   const veil = ctx.createRadialGradient(
@@ -563,6 +582,113 @@ export function renderOutroCard(
     ctx.textBaseline = 'middle';
     ctx.fillText(outro.subtitle.trim(), cx, outHeight * 0.88, outWidth * 0.8);
     ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Renders the Video Cover / Poster Frame (Phase 0 at t=0).
+ * Keeps frame 0 at full brightness/sharpness so video players and social feeds pick it up cleanly.
+ */
+export function renderCoverCard(
+  ctx: CanvasRenderingContext2D,
+  outWidth: number,
+  outHeight: number,
+  project: EditProject,
+  _cardLocalMs: number
+): void {
+  const style = project.style;
+  const cover = style.cover;
+  if (!cover) return;
+
+  ctx.save();
+  let drewImage = false;
+  if (cover.imageAssetKey) {
+    const key = brandAssetCacheKey(cover.imageAssetKey);
+    const img = getCachedImage(key);
+    if (img) {
+      const prepared = getPreparedBackgroundCanvas(key, img, 0, outWidth, outHeight);
+      if (prepared) {
+        ctx.drawImage(prepared, 0, 0, outWidth, outHeight);
+        drewImage = true;
+      }
+    }
+  }
+  if (!drewImage) {
+    drawCanvasBackground(ctx, style, outWidth, outHeight);
+  }
+
+  const hasTitle = Boolean(cover.title && cover.title.trim());
+  const hasSubtitle = Boolean(cover.subtitle && cover.subtitle.trim());
+  const hasBadge = Boolean(cover.badgeText && cover.badgeText.trim());
+
+  if (cover.showTitleOverlay && (hasTitle || hasSubtitle || hasBadge)) {
+    const scrimH = Math.round(outHeight * 0.44);
+    const scrimY = outHeight - scrimH;
+    const scrim = ctx.createLinearGradient(0, scrimY, 0, outHeight);
+    scrim.addColorStop(0, 'rgba(2, 6, 23, 0)');
+    scrim.addColorStop(0.5, 'rgba(2, 6, 23, 0.48)');
+    scrim.addColorStop(1, 'rgba(2, 6, 23, 0.84)');
+    ctx.fillStyle = scrim;
+    ctx.fillRect(0, scrimY, outWidth, scrimH);
+
+    const padX = Math.max(28, Math.round(outWidth * 0.055));
+    const bottomPad = Math.max(24, Math.round(outHeight * 0.065));
+    let cursorY = outHeight - bottomPad;
+
+    if (hasSubtitle) {
+      const subSize = Math.max(14, Math.round(outHeight * 0.028));
+      ctx.font = `500 ${subSize}px ${FONT_FAMILY}`;
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.9)';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(cover.subtitle!.trim(), padX, cursorY, outWidth - padX * 2);
+      cursorY -= Math.round(subSize * 1.45);
+    }
+
+    if (hasTitle) {
+      const titleSize = Math.max(26, Math.round(outHeight * 0.064));
+      ctx.save();
+      ctx.font = `700 ${titleSize}px ${FONT_FAMILY}`;
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.shadowColor = 'rgba(2, 6, 23, 0.55)';
+      ctx.shadowBlur = 18;
+      ctx.shadowOffsetY = 4;
+      const lines = wrapTextLines(ctx, cover.title!.trim(), outWidth - padX * 2, 2);
+      const lineH = Math.round(titleSize * 1.18);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        ctx.fillText(lines[i], padX, cursorY, outWidth - padX * 2);
+        cursorY -= lineH;
+      }
+      ctx.restore();
+      cursorY -= Math.round(outHeight * 0.012);
+    }
+
+    if (hasBadge) {
+      const badgeSize = Math.max(11, Math.round(outHeight * 0.02));
+      ctx.font = `700 ${badgeSize}px ${FONT_FAMILY}`;
+      const label = cover.badgeText!.trim().toUpperCase();
+      const tw = ctx.measureText(label).width;
+      const pillH = Math.round(badgeSize * 1.9);
+      const pillPadX = Math.round(badgeSize * 0.95);
+      const pillW = tw + pillPadX * 2;
+      const pillY = cursorY - pillH;
+      ctx.save();
+      drawRoundedRectPath(ctx, padX, pillY, pillW, pillH, pillH / 2);
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.22)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.55)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.fillStyle = '#e0f2fe';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, padX + pillPadX, pillY + pillH / 2 + 0.5);
+      ctx.restore();
+    }
   }
 
   ctx.restore();

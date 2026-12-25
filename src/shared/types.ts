@@ -63,6 +63,28 @@ export interface InteractionEvent {
 
 export type RecorderState = 'idle' | 'armed' | 'recording' | 'paused' | 'processing';
 
+export type RecordingWarning =
+  | 'STATIC_VIDEO_FRAMES'
+  | 'NO_INTERACTIONS_CAPTURED'
+  | 'NO_CURSOR_SAMPLES'
+  | 'TAB_BACKGROUND_DURING_REC'
+  | 'SINGLE_URL_ENTIRE_SESSION'
+  | 'CHUNK_WRITE_ERROR';
+
+export interface RecordingHealth {
+  sampledFrames: number;
+  changedFrameSamples: number;
+  motionRatio: number;
+  eventCount: number;
+  cursorSampleCount: number;
+  initialUrl: string;
+  finalUrl: string;
+  visitedUrls: string[];
+  wasBackgrounded: boolean;
+  chunkWriteErrors: number;
+  warnings: RecordingWarning[];
+}
+
 export interface RecorderStatus {
   ok: boolean;
   version: string;
@@ -75,7 +97,10 @@ export interface RecorderStatus {
   config: RecordingConfig;
   lastSessionId: string | null;
   armedOrigin?: string | null;
+  armedTabUrl?: string | null;
+  isArmedTabActive?: boolean;
   activeTabMatchesArmed?: boolean;
+  visitedUrls?: string[];
   hint?: string;
 }
 
@@ -94,6 +119,7 @@ export interface StopResult extends ActionResult {
   mimeType?: string;
   sizeBytes?: number;
   eventCount?: number;
+  health?: RecordingHealth;
 }
 
 export interface ExportResult {
@@ -153,6 +179,9 @@ export interface RecordingSessionMeta {
   viewportWidth?: number;
   viewportHeight?: number;
   editProject?: import('./edit-project').EditProject;
+  health?: RecordingHealth;
+  /** Compact JPEG data URL thumbnail captured from cover frame or first frame */
+  thumbnailDataUrl?: string;
 }
 
 export interface RecordingSessionRecord extends RecordingSessionMeta {
@@ -257,7 +286,7 @@ export interface RecorderHelpSchema {
 export const DEFAULT_RECORDING_CONFIG: RecordingConfig = {
   resolution: '1080p',
   fps: 60,
-  bitrateMbps: 8,
+  bitrateMbps: 14,
   format: 'auto',
   captureAudio: false,
   autoZoomEnabled: true,

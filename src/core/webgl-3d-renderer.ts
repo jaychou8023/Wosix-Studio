@@ -9,6 +9,19 @@ export interface CinematicPlaneResult {
   uvRect: { u0: number; v0: number; u1: number; v1: number };
 }
 
+export interface ResolvedCinematicPose {
+  blend?: number;
+  rx: number;
+  ry: number;
+  rz: number;
+  fovY: number;
+  dofStrength: number;
+  vignette: number;
+  focusNormX: number;
+  focusNormY: number;
+  focusRadius: number;
+}
+
 const CAMERA_DIST = 2.6;
 const NEAR_PLANE = 0.1;
 const FAR_PLANE = 20.0;
@@ -38,6 +51,10 @@ uniform float u_focusDepth;
 uniform float u_dofGain;
 uniform float u_dofMaxPx;
 uniform float u_vignette;
+uniform vec2 u_focusUv;
+uniform float u_focusRadius;
+uniform float u_planeAspect;
+uniform float u_dofStrength;
 out vec4 outColor;
 
 const vec2 POISSON[12] = vec2[](
@@ -47,9 +64,13 @@ const vec2 POISSON[12] = vec2[](
 );
 
 void main() {
-  float blurPx = clamp(abs(v_depth - u_focusDepth) * u_dofGain, 0.0, u_dofMaxPx);
+  float radialDist = length((v_uv - u_focusUv) * vec2(u_planeAspect, 1.0));
+  float radialFactor = smoothstep(u_focusRadius, max(u_focusRadius + 0.05, u_focusRadius * 2.4), radialDist);
+  float depthFactor = clamp(abs(v_depth - u_focusDepth) * u_dofGain, 0.0, u_dofMaxPx);
+  float radialBlur = radialFactor * u_dofStrength * u_dofMaxPx * 0.65;
+  float blurPx = clamp(max(depthFactor * (0.35 + 0.65 * radialFactor), radialBlur), 0.0, u_dofMaxPx);
   vec3 color;
-  if (blurPx < 0.35) {
+  if (blurPx < 0.75) {
     color = texture(u_page, v_uv).rgb;
   } else {
     vec2 texel = blurPx / u_resolution;
@@ -80,6 +101,10 @@ interface WebGLState {
   uDofGain: WebGLUniformLocation | null;
   uDofMaxPx: WebGLUniformLocation | null;
   uVignette: WebGLUniformLocation | null;
+  uFocusUv: WebGLUniformLocation | null;
+  uFocusRadius: WebGLUniformLocation | null;
+  uPlaneAspect: WebGLUniformLocation | null;
+  uDofStrength: WebGLUniformLocation | null;
   onContextLost: (e: Event) => void;
 }
 
@@ -277,10 +302,17 @@ function ensureState(): WebGLState | null {
     gl.bindVertexArray(null);
 
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const anisoExt =
+      gl.getExtension('EXT_texture_filter_anisotropic') ||
+      gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic');
+    if (anisoExt) {
+      const maxAniso = Math.min(8, gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 4);
+      gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
+    }
     gl.bindTexture(gl.TEXTURE_2D, null);
 
     const onContextLost = (e: Event) => {
@@ -304,6 +336,10 @@ function ensureState(): WebGLState | null {
       uDofGain: gl.getUniformLocation(program, 'u_dofGain'),
       uDofMaxPx: gl.getUniformLocation(program, 'u_dofMaxPx'),
       uVignette: gl.getUniformLocation(program, 'u_vignette'),
+      uFocusUv: gl.getUniformLocation(program, 'u_focusUv'),
+      uFocusRadius: gl.getUniformLocation(program, 'u_focusRadius'),
+      uPlaneAspect: gl.getUniformLocation(program, 'u_planeAspect'),
+      uDofStrength: gl.getUniformLocation(program, 'u_dofStrength'),
       onContextLost,
     };
     return cachedState;
@@ -336,7 +372,8 @@ export function renderCinematicPlane(
   pageCanvas: HTMLCanvasElement,
   camera: Pick<CameraState, 'x' | 'y' | 'scale'>,
   style: Camera3DStyle,
-  paddingPx?: number
+  paddingPx?: number,
+  resolvedPose?: ResolvedCinematicPose
 ): CinematicPlaneResult | null {
   try {
     if (!targetCtx || !targetCtx.canvas || !pageCanvas) return null;
@@ -373,18 +410,14 @@ export function renderCinematicPlane(
     const baseRx = clamp(style.rotateX, -20, 20);
     const baseRy = clamp(style.rotateY, -25, 25);
     const baseRz = clamp(style.rotateZ, -12, 12);
-    const rx = clamp(
-      style.dynamicFollow ? baseRx + (camera.y - 0.5) * 8 : baseRx,
-      -30,
-      30
-    );
-    const ry = clamp(
-      style.dynamicFollow ? baseRy + (camera.x - 0.5) * 12 : baseRy,
-      -35,
-      35
-    );
-    const rz = clamp(baseRz, -20, 20);
-    const fovY = clamp(style.perspective, 30, 65);
+    const rx = resolvedPose
+      ? clamp(resolvedPose.rx, -30, 30)
+      : clamp(style.dynamicFollow ? baseRx + (camera.y - 0.5) * 8 : baseRx, -30, 30);
+    const ry = resolvedPose
+      ? clamp(resolvedPose.ry, -35, 35)
+      : clamp(style.dynamicFollow ? baseRy + (camera.x - 0.5) * 12 : baseRy, -35, 35);
+    const rz = resolvedPose ? clamp(resolvedPose.rz, -20, 20) : clamp(baseRz, -20, 20);
+    const fovY = clamp(resolvedPose ? resolvedPose.fovY : style.perspective, 30, 65);
 
     const model = multiply(
       rotX(deg2rad(rx)),
@@ -428,14 +461,23 @@ export function renderCinematicPlane(
     const cxNdc = (minX + maxX) / 2;
     const cyNdc = (minY + maxY) / 2;
     const minDim = Math.min(outWidth, outHeight);
+    const safePad = paddingPx !== undefined && paddingPx >= 0
+      ? Math.min(paddingPx, Math.floor(minDim * 0.14))
+      : Math.round(minDim * 0.06);
     const padRatio =
       paddingPx !== undefined && paddingPx >= 0
         ? clamp((paddingPx * 2) / minDim, 0, 0.30)
         : 0.12;
     const fillRatio = clamp(0.92 - padRatio, 0.66, 0.92);
-    const fit = style.fullBleed
+    const targetFit = style.fullBleed
       ? Math.max(2 / bw, 2 / bh)
       : Math.min((2 * fillRatio) / bw, (2 * fillRatio) / bh);
+    // Smoothly bridge exact 2D padded framing -> target 3D framing via blend to eliminate any 1-frame size pop
+    const flatFillW = Math.max(10, outWidth - safePad * 2) / outWidth;
+    const flatFillH = Math.max(10, outHeight - safePad * 2) / outHeight;
+    const flatFit = Math.min((2 * flatFillW) / bw, (2 * flatFillH) / bh);
+    const poseBlend = resolvedPose?.blend !== undefined ? clamp01(resolvedPose.blend) : 1;
+    const fit = flatFit + (targetFit - flatFit) * poseBlend;
 
     const post = new Float32Array([
       fit, 0, 0, 0,
@@ -457,13 +499,20 @@ export function renderCinematicPlane(
     });
     const quad: Quad = [quadPoints[0], quadPoints[1], quadPoints[2], quadPoints[3]];
 
-    // 4. 计算焦点深度
-    const focusU = u1 > u0 ? clamp01((camera.x - u0) / (u1 - u0)) : 0.5;
-    const focusV = v1 > v0 ? clamp01((camera.y - v0) / (v1 - v0)) : 0.5;
+    // 4. 计算焦点深度与径向焦点 UV（支持鼠标/聚焦点实时追焦）
+    const focusTexU = resolvedPose ? clamp01(resolvedPose.focusNormX) : clamp01(camera.x);
+    const focusTexV = resolvedPose ? clamp01(resolvedPose.focusNormY) : clamp01(camera.y);
+    const focusU = u1 > u0 ? clamp01((focusTexU - u0) / (u1 - u0)) : 0.5;
+    const focusV = v1 > v0 ? clamp01((focusTexV - v0) / (v1 - v0)) : 0.5;
     const focusLocalX = (focusU - 0.5) * planeAspect;
     const focusLocalY = 0.5 - focusV;
     const [, , focusZ] = transformVec4(model, focusLocalX, focusLocalY, 0, 1);
     const focusDepth = focusZ - CAMERA_DIST;
+
+    const effectiveDof = clamp(resolvedPose ? resolvedPose.dofStrength : style.dofStrength, 0, 1);
+    const effectiveVignette = clamp(resolvedPose ? resolvedPose.vignette : style.vignette, 0, 1);
+    const visibleSpan = Math.max(0.12, u1 - u0);
+    const uvFocusRadius = clamp(resolvedPose ? resolvedPose.focusRadius : 0.24, 0.1, 0.45) * visibleSpan;
 
     // 5. 更新顶点缓冲（TRIANGLE_STRIP: bl, br, tl, tr）
     const vertices = new Float32Array([
@@ -485,6 +534,7 @@ export function renderCinematicPlane(
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, state.texture);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, pageCanvas);
+    gl.generateMipmap(gl.TEXTURE_2D);
 
     if (state.uMvp) gl.uniformMatrix4fv(state.uMvp, false, mvp2);
     if (state.uModelView) gl.uniformMatrix4fv(state.uModelView, false, modelView);
@@ -492,13 +542,25 @@ export function renderCinematicPlane(
     if (state.uResolution) gl.uniform2f(state.uResolution, outWidth, outHeight);
     if (state.uFocusDepth) gl.uniform1f(state.uFocusDepth, focusDepth);
     if (state.uDofGain) {
-      gl.uniform1f(state.uDofGain, clamp(style.dofStrength, 0, 1) * outHeight * 0.09);
+      gl.uniform1f(state.uDofGain, effectiveDof * outHeight * 0.09);
     }
     if (state.uDofMaxPx) {
       gl.uniform1f(state.uDofMaxPx, (22 * outHeight) / 1080);
     }
     if (state.uVignette) {
-      gl.uniform1f(state.uVignette, clamp(style.vignette, 0, 1));
+      gl.uniform1f(state.uVignette, effectiveVignette);
+    }
+    if (state.uFocusUv) {
+      gl.uniform2f(state.uFocusUv, focusTexU, focusTexV);
+    }
+    if (state.uFocusRadius) {
+      gl.uniform1f(state.uFocusRadius, uvFocusRadius);
+    }
+    if (state.uPlaneAspect) {
+      gl.uniform1f(state.uPlaneAspect, planeAspect);
+    }
+    if (state.uDofStrength) {
+      gl.uniform1f(state.uDofStrength, effectiveDof);
     }
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);

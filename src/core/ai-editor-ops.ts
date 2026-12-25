@@ -5,6 +5,7 @@ import {
   CaptionItem,
   CanvasStyle,
   EditProject,
+  TimelineMapper,
   VideoClip,
   ZoomSegment,
   applyCamera3DPreset,
@@ -17,6 +18,8 @@ export interface AutoTrimIdleOptions {
   keepPaddingMs?: number;
   mode?: 'cut' | 'speedup';
   idleSpeed?: number;
+  /** Protect caption, voiceover audio, and zoom intervals from being cut as idle (default true) */
+  respectCaptionsAndAudio?: boolean;
 }
 
 export interface DetectedIdleSpan {
@@ -48,30 +51,95 @@ export interface ProjectPatch {
 }
 
 /**
- * Detects long idle spans (no interactions) for non-destructive "Preview First, Accept/Ignore" UX.
+ * Detects long idle spans (no interactions, and optionally no captions/voiceover/zooms)
+ * within currently surviving clips for non-destructive "Preview First, Accept/Ignore" UX.
  */
 export function detectIdleSpans(
   project: EditProject,
   events: InteractionEvent[],
-  options: Pick<AutoTrimIdleOptions, 'minIdleMs' | 'keepPaddingMs'> = {}
+  options: Pick<AutoTrimIdleOptions, 'minIdleMs' | 'keepPaddingMs' | 'respectCaptionsAndAudio'> = {}
 ): DetectedIdleSpan[] {
-  const minIdleMs = Math.max(800, options.minIdleMs ?? 2000);
-  const keepPaddingMs = Math.max(150, options.keepPaddingMs ?? 500);
+  const minIdleMs = Math.max(800, options.minIdleMs ?? 3000);
+  const keepPaddingMs = Math.max(150, options.keepPaddingMs ?? 650);
+  const respectProtected = options.respectCaptionsAndAudio ?? true;
 
-  const activeTimes = events
-    .filter((e) => e.type !== 'move')
-    .map((e) => e.timestampMs)
-    .filter((t) => t >= 0 && t <= project.sourceDurationMs)
-    .sort((a, b) => a - b);
+  const rawBusy: Array<[number, number]> = [];
 
-  if (activeTimes.length === 0) {
+  for (const e of events) {
+    if (e.type === 'move') continue;
+    const t = e.timestampMs;
+    if (t < 0 || t > project.sourceDurationMs) continue;
+    rawBusy.push([
+      Math.max(0, t - keepPaddingMs),
+      Math.min(project.sourceDurationMs, t + keepPaddingMs),
+    ]);
+  }
+
+  if (respectProtected) {
+    // Protect active captions (±250ms)
+    for (const cap of project.captions ?? []) {
+      if (cap.endMs > cap.startMs) {
+        rawBusy.push([
+          Math.max(0, cap.startMs - 250),
+          Math.min(project.sourceDurationMs, cap.endMs + 250),
+        ]);
+      }
+    }
+
+    // Protect active zoom segments (±200ms)
+    for (const z of project.zooms ?? []) {
+      if (z.endMs > z.startMs) {
+        rawBusy.push([
+          Math.max(0, z.startMs - 200),
+          Math.min(project.sourceDurationMs, z.endMs + 200),
+        ]);
+      }
+    }
+
+    // Protect voiceover audio clips mapped back from output timeline to source intervals (±250ms)
+    const audioClips = project.audioClips ?? [];
+    if (audioClips.length > 0 && project.clips.length > 0) {
+      const mapper = new TimelineMapper(project.clips);
+      const ranges = mapper.getClipRanges();
+      for (const ac of audioClips) {
+        const acStart = Math.max(0, ac.startMs);
+        const acEnd = acStart + Math.max(0, ac.durationMs);
+        if (acEnd <= acStart) continue;
+
+        for (const r of ranges) {
+          const ovStart = Math.max(acStart, r.outStart);
+          const ovEnd = Math.min(acEnd, r.outEnd);
+          if (ovEnd <= ovStart) continue;
+
+          const playOvEnd = Math.min(ovEnd, r.playEnd);
+          let srcStart = r.clip.sourceStartMs;
+          let srcEnd = r.clip.sourceEndMs;
+          if (playOvEnd > ovStart) {
+            srcStart = r.clip.sourceStartMs + (ovStart - r.outStart) * r.clip.speed;
+            srcEnd = r.clip.sourceStartMs + (playOvEnd - r.outStart) * r.clip.speed;
+          } else {
+            srcStart = Math.max(r.clip.sourceStartMs, r.clip.sourceEndMs - 250);
+            srcEnd = r.clip.sourceEndMs;
+          }
+          if (ovEnd > r.playEnd) {
+            srcEnd = r.clip.sourceEndMs;
+          }
+          rawBusy.push([
+            Math.max(0, srcStart - 250),
+            Math.min(project.sourceDurationMs, srcEnd + 250),
+          ]);
+        }
+      }
+    }
+  }
+
+  if (rawBusy.length === 0) {
     return [];
   }
 
+  rawBusy.sort((a, b) => a[0] - b[0]);
   const busy: Array<[number, number]> = [];
-  for (const t of activeTimes) {
-    const s = Math.max(0, t - keepPaddingMs);
-    const e = Math.min(project.sourceDurationMs, t + keepPaddingMs);
+  for (const [s, e] of rawBusy) {
     const prev = busy[busy.length - 1];
     if (prev && s <= prev[1]) {
       prev[1] = Math.max(prev[1], e);
@@ -80,29 +148,37 @@ export function detectIdleSpans(
     }
   }
 
+  // Only detect idle spans inside currently surviving clips
   const spans: DetectedIdleSpan[] = [];
-  let cursor = 0;
-  for (const [bStart, bEnd] of busy) {
-    const gap = bStart - cursor;
-    if (gap >= minIdleMs) {
+  const survivingClips = [...project.clips]
+    .filter((c) => c.sourceEndMs > c.sourceStartMs)
+    .sort((a, b) => a.sourceStartMs - b.sourceStartMs);
+
+  for (const clip of survivingClips) {
+    let cursor = clip.sourceStartMs;
+    for (const [bStart, bEnd] of busy) {
+      if (bEnd <= cursor) continue;
+      if (bStart >= clip.sourceEndMs) break;
+      const gap = bStart - cursor;
+      if (gap >= minIdleMs) {
+        spans.push({
+          id: `idle_${spans.length + 1}_${Math.round(cursor)}`,
+          sourceStartMs: Math.round(cursor),
+          sourceEndMs: Math.round(bStart),
+          durationMs: Math.round(gap),
+        });
+      }
+      cursor = Math.max(cursor, Math.min(clip.sourceEndMs, bEnd));
+    }
+    const trailing = clip.sourceEndMs - cursor;
+    if (trailing >= minIdleMs) {
       spans.push({
         id: `idle_${spans.length + 1}_${Math.round(cursor)}`,
         sourceStartMs: Math.round(cursor),
-        sourceEndMs: Math.round(bStart),
-        durationMs: Math.round(gap),
+        sourceEndMs: Math.round(clip.sourceEndMs),
+        durationMs: Math.round(trailing),
       });
     }
-    cursor = bEnd;
-  }
-
-  const trailing = project.sourceDurationMs - cursor;
-  if (trailing >= minIdleMs) {
-    spans.push({
-      id: `idle_${spans.length + 1}_${Math.round(cursor)}`,
-      sourceStartMs: Math.round(cursor),
-      sourceEndMs: Math.round(project.sourceDurationMs),
-      durationMs: Math.round(trailing),
-    });
   }
 
   return spans;
@@ -110,6 +186,7 @@ export function detectIdleSpans(
 
 /**
  * Applies a single accepted idle span decision (cut out or speedup) to current project clips.
+ * Preserves clip.holdEndMs on the rightmost surviving segment of a split clip.
  */
 export function applyIdleSpanDecision(
   project: EditProject,
@@ -123,11 +200,13 @@ export function applyIdleSpanDecision(
       nextClips.push(clip);
       continue;
     }
+    const hasRight = clip.sourceEndMs > span.sourceEndMs;
     if (clip.sourceStartMs < span.sourceStartMs) {
       nextClips.push({
         ...clip,
         id: `${clip.id}_L`,
         sourceEndMs: span.sourceStartMs,
+        holdEndMs: undefined,
       });
     }
     if (mode === 'speedup') {
@@ -140,14 +219,16 @@ export function applyIdleSpanDecision(
           sourceStartMs: s,
           sourceEndMs: e,
           speed: idleSpeed,
+          holdEndMs: hasRight ? undefined : clip.holdEndMs,
         });
       }
     }
-    if (clip.sourceEndMs > span.sourceEndMs) {
+    if (hasRight) {
       nextClips.push({
         ...clip,
         id: `${clip.id}_R`,
         sourceStartMs: span.sourceEndMs,
+        holdEndMs: clip.holdEndMs,
       });
     }
   }
@@ -164,12 +245,16 @@ export function autoTrimIdle(
   events: InteractionEvent[],
   options: AutoTrimIdleOptions = {}
 ): EditProject {
-  const minIdleMs = Math.max(800, options.minIdleMs ?? 2400);
-  const keepPaddingMs = Math.max(150, options.keepPaddingMs ?? 550);
+  const minIdleMs = Math.max(800, options.minIdleMs ?? 3000);
+  const keepPaddingMs = Math.max(150, options.keepPaddingMs ?? 650);
   const mode = options.mode ?? 'cut';
   const idleSpeed = Math.max(1.5, Math.min(4.0, options.idleSpeed ?? 3.0));
 
-  const spans = detectIdleSpans(project, events, { minIdleMs, keepPaddingMs });
+  const spans = detectIdleSpans(project, events, {
+    minIdleMs,
+    keepPaddingMs,
+    respectCaptionsAndAudio: options.respectCaptionsAndAudio,
+  });
   if (spans.length === 0) return project;
 
   let next = project;
@@ -228,42 +313,52 @@ export function autoPolishZooms(
 }
 
 /**
- * Generates clean step captions from semantic interaction events.
- * Preserves manually edited human captions (aiGenerated === false).
+ * Generates clean, natural captions from semantic interaction events.
+ * - If manual/recording-time captions already exist and `options.force` is not true, preserves them untouched.
+ * - Filters out `marker` events, sensitive inputs, single-char noise, and intervals already covered by manual captions.
+ * - Drops mechanical "步骤 N：" prefixes.
  */
 export function autoGenerateCaptions(
   project: EditProject,
-  events: InteractionEvent[]
+  events: InteractionEvent[],
+  options: { force?: boolean } = {}
 ): EditProject {
+  const manualCaptions = project.captions.filter((c) => c.aiGenerated !== true);
+  if (manualCaptions.length > 0 && !options.force) {
+    return {
+      ...project,
+      captions: manualCaptions,
+    };
+  }
+
   const meaningful = events
-    .filter(
-      (e) =>
-        (e.type === 'click' || e.type === 'input' || e.type === 'select' || e.type === 'marker') &&
-        e.label &&
-        e.label.trim().length > 0
-    )
+    .filter((e) => {
+      if (e.sensitive) return false;
+      if (e.type !== 'click' && e.type !== 'input' && e.type !== 'select') return false;
+      const label = (e.label ?? '').trim();
+      if (label.length < 2 || /^[\d\s\p{P}\p{S}]+$/u.test(label)) return false;
+      return true;
+    })
     .sort((a, b) => a.timestampMs - b.timestampMs);
 
-  const manualCaptions = project.captions.filter((c) => c.aiGenerated === false);
   const generated: CaptionItem[] = [];
   let step = 0;
 
   for (const ev of meaningful) {
     const startMs = Math.max(0, Math.round(ev.timestampMs));
+    const coveredByManual = manualCaptions.some(
+      (m) => startMs >= m.startMs - 800 && startMs <= m.endMs + 800
+    );
+    if (coveredByManual) continue;
+
     const prev = generated[generated.length - 1];
     if (prev && startMs - prev.startMs < 700) {
       continue;
     }
     step += 1;
     const prefix =
-      ev.type === 'click'
-        ? '点击'
-        : ev.type === 'input'
-          ? '输入'
-          : ev.type === 'select'
-            ? '选择'
-            : '标记';
-    const text = `步骤 ${step}：${prefix}「${ev.label!.trim().slice(0, 32)}」`;
+      ev.type === 'click' ? '点击' : ev.type === 'input' ? '输入' : '选择';
+    const text = `${prefix}${ev.label!.trim().slice(0, 32)}`;
     const endMs = Math.min(project.sourceDurationMs, startMs + 2200);
     if (prev && prev.endMs > startMs) {
       prev.endMs = Math.max(prev.startMs + 400, startMs - 50);
@@ -402,8 +497,8 @@ export function parseNaturalLanguageCommand(
     summaries.push(`设置水印「${wmMatch[1]}」`);
   }
 
-  // 8. 3D 电影镜头：开启 / 关闭 / 左斜拍 / 右斜拍 / 电影跟拍
-  if (/3d|3D|电影镜头|透视|倾斜|运镜|景深/.test(text)) {
+  // 8. 3D 电影镜头：开启 / 关闭 / 左斜拍 / 右斜拍 / 电影跟拍 / 随机机位 / 换角度 / 鼠标追焦 / 聚焦切3D
+  if (/3d|3D|电影镜头|透视|倾斜|运镜|景深|跟拍|追焦/.test(text)) {
     const current = next.style.camera3d ?? createDefaultCamera3DStyle();
     const off = /关闭|关掉|取消|不要|去掉/.test(text);
     if (off) {
@@ -415,17 +510,45 @@ export function parseNaturalLanguageCommand(
         },
       };
       summaries.push('关闭 3D 电影镜头');
+    } else if (/换.*?(?:角度|机位|一批)/.test(text)) {
+      const nextSeed = ((current.motionSeed ?? 42) * 1664525 + 1013904223) >>> 0;
+      const base = current.enabled ? current : applyCamera3DPreset('cinematic-follow', current);
+      next = {
+        ...next,
+        style: {
+          ...next.style,
+          camera3d: {
+            ...base,
+            enabled: true,
+            motionVariety: true,
+            motionSeed: (nextSeed % 99991) + 1,
+          },
+        },
+      };
+      summaries.push('已更换 3D 多机位角度组合');
     } else {
       const preset: Camera3DPreset = /左/.test(text)
         ? 'tilt-left'
         : /右/.test(text)
           ? 'tilt-right'
           : 'cinematic-follow';
+      const applied = applyCamera3DPreset(preset, current);
+      if (/随机|多机位|多角度/.test(text)) {
+        applied.motionVariety = true;
+      }
+      if (/全程/.test(text)) {
+        applied.transitionMode = 'always-3d';
+      } else if (/聚焦|缩放|自动切/.test(text)) {
+        applied.transitionMode = 'zoom-triggered';
+      }
+      if (/鼠标|光标|追焦/.test(text)) {
+        applied.focusMode = 'auto-cursor';
+      }
       next = {
         ...next,
         style: {
           ...next.style,
-          camera3d: applyCamera3DPreset(preset, current),
+          camera3d: applied,
         },
       };
       summaries.push(

@@ -82,7 +82,12 @@ describe('Studio 2.0 EditProject (EDL), TimelineMapper & AI Ops', () => {
       isRawCapture: true,
     });
 
-    const cutProj = autoTrimIdle(base, events, { minIdleMs: 2000, keepPaddingMs: 500, mode: 'cut' });
+    const cutProj = autoTrimIdle(base, events, {
+      minIdleMs: 2000,
+      keepPaddingMs: 500,
+      mode: 'cut',
+      respectCaptionsAndAudio: false,
+    });
     const cutMapper = new TimelineMapper(cutProj.clips);
     expect(cutMapper.getTotalOutputDurationMs()).toBeLessThan(3500);
 
@@ -91,6 +96,7 @@ describe('Studio 2.0 EditProject (EDL), TimelineMapper & AI Ops', () => {
       keepPaddingMs: 500,
       mode: 'speedup',
       idleSpeed: 3.0,
+      respectCaptionsAndAudio: false,
     });
     expect(speedProj.clips.some((c) => c.speed === 3.0)).toBe(true);
   });
@@ -160,7 +166,11 @@ describe('Studio 2.0 EditProject (EDL), TimelineMapper & AI Ops', () => {
       events,
       isRawCapture: true,
     });
-    const spans = detectIdleSpans(proj, events, { minIdleMs: 1800, keepPaddingMs: 400 });
+    const spans = detectIdleSpans(proj, events, {
+      minIdleMs: 1800,
+      keepPaddingMs: 400,
+      respectCaptionsAndAudio: false,
+    });
     expect(spans.length).toBe(1);
     expect(spans[0].durationMs).toBeGreaterThan(3500);
 
@@ -250,5 +260,105 @@ describe('Studio 2.0 EditProject (EDL), TimelineMapper & AI Ops', () => {
     expect(pickH264CodecProfiles(1920, 1080)[0]).toBe('avc1.640028');
     expect(pickH264CodecProfiles(2560, 1440)[0]).toBe('avc1.640032');
     expect(pickH264CodecProfiles(3840, 2160)[0]).toBe('avc1.640033');
+  });
+
+  it('autoGenerateCaptions excludes markers, removes mechanical step prefixes, and preserves manual captions (v2.2.1)', () => {
+    const events: InteractionEvent[] = [
+      { id: 'e1', type: 'marker', timestampMs: 200, normX: 0.5, normY: 0.5, label: '第1步' },
+      { id: 'e2', type: 'click', timestampMs: 1000, normX: 0.2, normY: 0.2, label: '新建工单' },
+      { id: 'e3', type: 'click', timestampMs: 4000, normX: 0.6, normY: 0.4, label: '导出报告' },
+    ];
+    const proj = createInitialEditProject({
+      sessionId: 's_cap_clean',
+      durationMs: 6000,
+      events,
+      isRawCapture: true,
+    });
+    expect(proj.captions.some((c) => c.text.includes('标记'))).toBe(false);
+    expect(proj.captions.some((c) => /^步骤\s*\d+/.test(c.text))).toBe(false);
+
+    const withManual = {
+      ...proj,
+      captions: [
+        {
+          id: 'manual_1',
+          startMs: 800,
+          endMs: 2600,
+          text: '人工编写的高质量字幕',
+          position: 'bottom' as const,
+          aiGenerated: false,
+        },
+      ],
+    };
+
+    const preserved = autoGenerateCaptions(withManual, events);
+    expect(preserved.captions).toHaveLength(1);
+    expect(preserved.captions[0].id).toBe('manual_1');
+
+    const forced = autoGenerateCaptions(withManual, events, { force: true });
+    expect(forced.captions.some((c) => c.id === 'manual_1')).toBe(true);
+    expect(forced.captions.some((c) => c.text.includes('导出报告'))).toBe(true);
+    expect(forced.captions.some((c) => c.text.includes('新建工单'))).toBe(false);
+  });
+
+  it('detectIdleSpans protects caption, voiceover audio, and zoom intervals and preserves holdEndMs (v2.2.2)', () => {
+    const events: InteractionEvent[] = [
+      { id: 'e1', type: 'click', timestampMs: 500, normX: 0.2, normY: 0.2, label: '开始' },
+      { id: 'e2', type: 'click', timestampMs: 14500, normX: 0.7, normY: 0.5, label: '结束' },
+    ];
+    const base = createInitialEditProject({
+      sessionId: 's_idle_protect',
+      durationMs: 16000,
+      events,
+      isRawCapture: true,
+    });
+    const proj = {
+      ...base,
+      clips: [{ id: 'c0', sourceStartMs: 0, sourceEndMs: 16000, speed: 1, holdEndMs: 800 }],
+      captions: [
+        {
+          id: 'cap_narrate',
+          startMs: 1500,
+          endMs: 6500,
+          text: '正在讲解系统架构与关键指标',
+          position: 'bottom' as const,
+          aiGenerated: false,
+        },
+      ],
+      audioClips: [
+        {
+          id: 'aud_1',
+          startMs: 7000,
+          durationMs: 4000,
+          text: '配音解说段落',
+          voice: 'zh-CN',
+          audioBlobKey: 'blob_1',
+          volume: 1,
+        },
+      ],
+    };
+
+    // With protection enabled, [1500..6500] (caption) and [7000..11000] (audio) must not be cut
+    const protectedSpans = detectIdleSpans(proj, events, {
+      minIdleMs: 2500,
+      keepPaddingMs: 500,
+      respectCaptionsAndAudio: true,
+    });
+    for (const s of protectedSpans) {
+      expect(s.sourceEndMs <= 1500 || s.sourceStartMs >= 6500).toBe(true);
+      expect(s.sourceEndMs <= 7000 || s.sourceStartMs >= 11000).toBe(true);
+    }
+
+    // With protection disabled, the whole middle gap is detected and cutting preserves holdEndMs on right half
+    const unprotected = detectIdleSpans(proj, events, {
+      minIdleMs: 3000,
+      keepPaddingMs: 650,
+      respectCaptionsAndAudio: false,
+    });
+    expect(unprotected.length).toBe(1);
+    const cut = applyIdleSpanDecision(proj, unprotected[0], 'cut');
+    expect(cut.clips.length).toBe(2);
+    expect(cut.clips[0].holdEndMs).toBeUndefined();
+    expect(cut.clips[1].holdEndMs).toBe(800);
   });
 });

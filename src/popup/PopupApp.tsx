@@ -186,7 +186,7 @@ export const PopupApp: React.FC = () => {
             <path d="M 22 36 L 38 92 L 56 54 L 74 92 L 90 36" fill="none" stroke="#F8FAFC" strokeWidth="14" strokeLinecap="round" strokeLinejoin="round" />
             <circle cx="101" cy="35" r="14" fill="#F43F5E" />
           </svg>
-          <strong style={{ fontSize: 13.5 }}>Wosix Studio 2.2</strong>
+          <strong style={{ fontSize: 13.5 }}>Wosix Studio 2.2.2</strong>
           <a
             href="https://github.com/jaychou8023/Wosix-Studio"
             target="_blank"

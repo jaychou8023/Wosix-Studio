@@ -1,8 +1,8 @@
 <div align="center">
 
-![Wosix Studio 2.0 Hero Banner](./assets/wosix-promo-hero.png)
+![Wosix Studio 2.2.2 Hero Banner](./assets/wosix-promo-hero.png)
 
-# Wosix Studio 2.2
+# Wosix Studio 2.2.2
 
 **简体中文** | [English](./README.en.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md)
 
@@ -31,23 +31,23 @@
 2. **商业工具太贵且封闭**：Screen Studio / FocuSee 不支持开源自托管，更**没有给 AI Agent 开放自动化协议**；
 3. **AI 自动化操作太像机器人**：AI 瞬移点击、瞬间填表单，人类观众根本看不清，录完也无法二次精剪、打码和配音。
 
-**Wosix Studio 2.0** 专为 **人类 + AI Agent 协同** 而生：
+**Wosix Studio 2.2.2** 专为 **人类 + AI Agent 协同** 而生：
 - 纯浏览器端零外部依赖（**优先推荐 Ego 浏览器**，同时兼容 Chrome，加载即用）；
 - 既支持**人类像剪映/即梦一样多轨可视化精修**，又通过 `window.__EGO_RECORDER__` 与 `window.__EGO_STUDIO__` **向任意 AI Agent 开放全链路录制与剪辑能力**！
 
 ---
 
-## 真实界面预览（Wosix Studio 2.0）
+## 真实界面预览（Wosix Studio 2.2.2）
 
-![Wosix Studio 2.0 真实界面截图](./assets/wosix-studio-real-ui.jpg)
+![Wosix Studio 2.2.2 真实界面截图](./assets/wosix-studio-real-ui.jpg)
 
-> 上图为 **Wosix Studio 2.0** 实际运行截图：极简 44px 顶栏 + 左侧 AI 精剪/配音/镜头/字幕/打码/包装抽屉 + 中心电影感悬浮舞台（含矢量鼠标轨迹与步骤字幕）+ 底部胶片缩略图多轨时间轴 + 右侧画布/动效/光标检查器。
+> 上图为 **Wosix Studio 2.2.2** 实际运行截图：极简 44px 顶栏 + 左侧 AI 精剪/配音/镜头/字幕/打码/包装抽屉 + 中心电影感悬浮舞台（含矢量鼠标轨迹与步骤字幕）+ 底部胶片缩略图多轨时间轴 + 右侧画布/动效/光标检查器。
 
 ---
 
 ## 核心特性
 
-![Wosix Studio 2.0 核心特性一览](./assets/wosix-promo-features.png)
+![Wosix Studio 2.2.2 核心特性一览](./assets/wosix-promo-features.png)
 
 | 能力模块 | 亮点说明 |
 | --- | --- |
@@ -79,7 +79,7 @@ npm run build
 2. 开启右上角 **开发者模式（Developer mode）**
 3. 点击 **加载已解压的扩展程序（Load unpacked）**，选择项目下的 `dist/` 目录
 4. 点击右上角 **Wosix Studio** 插件图标：
-   - **手动录制**：点「立即录制」，停止后自动进入 **Wosix Studio 2.0** 剪辑与导出；
+   - **手动录制**：点「立即录制」，停止后自动进入 **Wosix Studio 2.2.2** 剪辑与导出；
    - **AI 驱动录制**：点一次「开启 AI 待命」，然后让 AI 接管浏览器自动演示！
 
 ---
@@ -91,12 +91,12 @@ npm run build
 ```js
 // 1. 录制阶段：通过 window.__EGO_RECORDER__ 控制（支持 ego-browser / Playwright）
 await page.evaluate(() => window.__EGO_RECORDER__.start({}));
-await page.evaluate(() => window.__EGO_RECORDER__.caption('步骤 1：登录系统控制台', 2600));
+await page.evaluate(() => window.__EGO_RECORDER__.caption('进入系统控制台，查看实时运行指标', 2600));
 await page.evaluate(() => window.__EGO_RECORDER__.mark('登录页'));
 // ... AI 以人类节奏执行点击、逐字输入、页面巡检 ...
 await page.evaluate(() => window.__EGO_RECORDER__.stop({ openStudio: true }));
 
-// 2. 后期阶段：在 Studio 2.0 通过 window.__EGO_STUDIO__ 全自动精剪与配音
+// 2. 后期阶段：在 Studio 2.2.2 通过 window.__EGO_STUDIO__ 全自动精剪与配音
 await studioPage.evaluate(async () => {
   await window.__EGO_STUDIO__.autoTrimIdle({ mode: 'cut' });       // 自动切除加载等待空镜
   await window.__EGO_STUDIO__.autoPolishZooms();                   // 平滑合并抖动缩放镜头
@@ -110,7 +110,7 @@ await studioPage.evaluate(async () => {
 
 ## 声音克隆与 AI 自动语音讲解
 
-Wosix Studio 2.0 左侧栏点击 **「配音」** 图标，兼容 OpenAI 风格的 **IndexTTS2** 语音网关：
+Wosix Studio 2.2.2 左侧栏点击 **「配音」** 图标，兼容 OpenAI 风格的 **IndexTTS2** 语音网关：
 - `GET /v1/voices`：拉取内置与自定义克隆音色
 - `POST /v1/voices`（`multipart/form-data`: `name` + `file`）：上传 5–15 秒音频或麦克风直录一键克隆新音色
 - `POST /v1/audio/speech`：高速合成 16-bit PCM WAV 语音并自动绘制时间轴波形
@@ -127,7 +127,7 @@ flowchart LR
     CS --> BG["Service Worker\n(同标签页校验 / 状态机)"]
     BG --> OFF["Offscreen Document\n(tabCapture + 高清流)"]
     OFF --> IDB[("IndexedDB v2\n原始视频 + 轨迹 + 音频 Blob")]
-    IDB --> ST["Wosix Studio 2.0 多轨工作台\n(EditProject EDL + WebCodecs + AudioMixer)"]
+    IDB --> ST["Wosix Studio 2.2.2 多轨工作台\n(EditProject EDL + WebCodecs + AudioMixer)"]
     TTS["IndexTTS2 声音克隆网关"] <--> ST
 ```
 
@@ -140,12 +140,12 @@ flowchart LR
 │   ├── content/                  # MAIN 世界 AI 协议 & ISOLATED DOM 交互采集
 │   ├── offscreen/                # tabCapture 流捕获与无头导出
 │   ├── core/                     # 弹簧相机、非破坏性渲染器、WebCodecs 导出、IndexTTS2 & 混音器
-│   ├── studio/                   # Studio 2.0 多轨时间轴、画布打码/重定焦、配音面板、GIF 帧精选
+│   ├── studio/                   # Studio 2.2.2 多轨时间轴、画布打码/重定焦、配音面板、GIF 帧精选
 │   ├── popup/ & sidepanel/       # 快捷参数面板（含一键复制 Agent Skill）与实时事件侧边栏
 │   └── workers/                  # 纯浏览器端 gifenc 调色板 GIF 编码 Worker
 ├── ai-bridge/                    # ego-browser 人类节奏驱动 Helper（贝塞尔移鼠 + 逐字输入）
 ├── skill/ego-video-recorder/     # 开箱即用的 Agent Skill (SKILL.md)
-└── tests/                        # Vitest 单元测试（23/23 通过）
+└── tests/                        # Vitest 单元测试（61/61 通过）
 ```
 
 ---
@@ -161,6 +161,20 @@ npm run build       # 构建生产级 Chrome MV3 插件到 dist/
 ---
 
 ## 版本迭代记录
+
+### v2.2.2（2026-12-25）
+- **智能删空镜保护字幕与配音**：`detectIdleSpans` 自动保护活跃字幕、AI 配音（含 `holdEndMs` 反映射）与缩放镜头区间，仅在当前存活片段内扫描超过 `3.0s` 的纯空白等待段，彻底消除长讲解视频整条时间轴全标红的问题。
+- **全链路清晰度提升**：StageCanvas 预览画布解除 `960px` 硬上限（Retina 屏最高 `1920px` 精修、`1440px` 流畅播放）；WebGL2 3D 纹理启用 `Mipmap + EXT_texture_filter_anisotropic` 与 DoF 焦点清晰死区；录制与导出按分辨率自动保底高码率（`1080p >= 14 Mbps`、`2K >= 22 Mbps`）。
+- **录制健康验真防误报**：`background` 增加同窗口 `armedWindowId` 保护，彻底解决多窗口/多 Space 误报 `TAB_BACKGROUND_DURING_REC`；画面活性采样升级至 `32×18` + 局部块峰值差，并结合交互数与多页路由综合判定，不再误杀慢节奏深度解说。
+- **新增「设为封面页」完整闭环**：支持从当前播放头一键截取封面或上传自定义封面图，支持「首帧定格（默认 `0.3s`）」与「片头背景」双模式、可选标题叠加、实时同步媒体库缩略图与一键下载高清 PNG，同步开放 `window.__EGO_STUDIO__.setCover()`。
+- **WebCodecs 导出 3–5 倍提速**：恢复安全 `2.5x–4.0x` 自适应倍速解码、定格帧（`holdEndMs`）静态零重绘复用、2D 静态底图（背景+阴影+窗框）离屏缓存与 `encoder.ondequeue` 事件驱动背压；导出弹窗新增 `24 / 30 / 60 fps` 帧率选择与实时 ETA 预计剩余时间。
+- **3D 电影镜头动效升级与检查器重构**：新增确定性导演编排引擎（`cinematic-choreographer`），默认 `zoom-triggered` 平面↔3D 丝滑推入/回正过渡（无缝匹配 2D 边距零跳变）、6 套电影机位确定性随机跟拍（相邻防重复 + 构图偏置 + 「🎲 换一批机位角度」+ 单镜锁定 `shotId`）以及 WebGL2 混合深度+径向鼠标景深追焦（`auto-cursor`）；右侧检查器 3-Tab 重构为 `画布 | 3D镜头 | 动效·光标`。
+
+### v2.2.1（2026-12-25）
+- **杜绝画幅压扁与默认 `16:9` 画布**：`offscreen` 录制改为严格等比 `contain` 绘制，彻底消除中途调整窗口宽度导致的画面横向拉伸；新建工程默认画布比例改为标准 `16:9`（导出 `1920×1080`）。
+- **根治导出错帧与音画失步（Auto-Pacing）**：Studio 预览 `<video>` 改用屏幕外可见占位（消除 `display: none` 节流），导出时创建独立临时 `<video>` 与确定性逐帧 seek 兜底；新增 `VideoClip.holdEndMs` 画面自动定格延展机制与 `voiceover-sync` 对齐引擎，确保每句配音与当前操作 100% 同步且零尾部截断。
+- **自然字幕清洗与单字幕防重叠**：`autoGenerateCaptions` 不再覆盖已有手工解说字幕、自动过滤 `marker` 事件并移除机械的「步骤 N：」前缀；渲染层同一时刻每位置仅绘制最高优先级单条字幕，杜绝字叠字。
+- **录制健康验真、异步配音与稳定性修复**：新增录制帧活性采样与 `RecordingHealth` 异常告警横幅、同标签页跨域跟录、非阻塞 `startVoiceoverJob / getVoiceoverJobStatus` 异步配音轮询、时间轴多轨滚动防裁切，以及 `Map` 音色表修复（避免 `"__proto__"` 等特殊音色名引发白屏）与 `StudioErrorBoundary`。
 
 ### v2.2.0（2026-12-25）
 - **品牌包装与模板体系（Brand Presets）**：新增 4 套开箱即用的内置品牌模板（`SaaS 暗黑演示` / `极光发布会` / `商务墨绿` / `极简白底`），并支持将当前整套包装（壁纸、窗框、阴影、Logo、片头/片尾文案）一键保存为自定义模板，跨会话复用。

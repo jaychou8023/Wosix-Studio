@@ -122,6 +122,9 @@ export async function ensureProjectAssetsLoaded(project: EditProject | null | un
     tasks.push(preloadBrandAsset(style.background.customImageKey));
   }
 
+  if (style.cover?.enabled && style.cover.imageAssetKey) {
+    tasks.push(preloadBrandAsset(style.cover.imageAssetKey));
+  }
   if (style.introCard?.enabled && style.introCard.customLogoKey) {
     tasks.push(preloadBrandAsset(style.introCard.customLogoKey));
   }

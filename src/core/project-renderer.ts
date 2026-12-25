@@ -14,10 +14,19 @@ import {
   InteractionEvent,
 } from '../shared/types';
 import {
+  brandAssetCacheKey,
+  getCachedImage,
+  wallpaperCacheKey,
+} from './asset-cache';
+import {
   clampCameraCenter,
   computeSourceCrop,
 } from './camera-engine';
 import { drawCanvasBackground } from './card-renderer';
+import {
+  EvaluatedCinematicPose,
+  evaluateCinematicCamera,
+} from './cinematic-choreographer';
 import {
   Quad,
   projectQuadUv,
@@ -31,6 +40,8 @@ const CURSOR_TRAIL_TTL_MS = 260;
 const RIPPLE_DURATION_MS = 500;
 
 let cachedPageCanvas: HTMLCanvasElement | null = null;
+let static2dCacheKey = '';
+let static2dCanvas: HTMLCanvasElement | null = null;
 
 function getPageCanvas(width: number, height: number): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null;
@@ -596,11 +607,27 @@ function drawCaptionsAndWatermark(
 ): void {
   const { style } = project;
 
-  // Active Captions
+  // Active Captions: at most 1 winning caption per position (manual priority > most recent startMs)
   const activeCaptions = project.captions.filter(
     (c) => sourceMs >= c.startMs && sourceMs <= c.endMs && c.text.trim().length > 0
   );
+  const winners = new Map<'bottom' | 'top', CaptionItem>();
   for (const cap of activeCaptions) {
+    const pos: 'bottom' | 'top' = cap.position === 'top' ? 'top' : 'bottom';
+    const existing = winners.get(pos);
+    if (!existing) {
+      winners.set(pos, cap);
+      continue;
+    }
+    const capManual = cap.aiGenerated !== true;
+    const existingManual = existing.aiGenerated !== true;
+    if (capManual && !existingManual) {
+      winners.set(pos, cap);
+    } else if (capManual === existingManual && cap.startMs >= existing.startMs) {
+      winners.set(pos, cap);
+    }
+  }
+  for (const cap of winners.values()) {
     drawCaptionBar(ctx, cap, outWidth, outHeight);
   }
 
@@ -677,6 +704,7 @@ function renderCinematicFrame(
   contentRect: { x: number; y: number; width: number; height: number },
   camera: CameraState,
   camera3d: Camera3DStyle,
+  evaluatedPose: EvaluatedCinematicPose,
   sessionUrl?: string
 ): ProjectRenderMeta | null {
   const outWidth = ctx.canvas.width;
@@ -740,8 +768,22 @@ function renderCinematicFrame(
           y: chromeTopRatio + camera.y * (1 - chromeTopRatio),
         }
       : camera;
+  const adjustedPose =
+    chromeTopRatio > 0
+      ? {
+          ...evaluatedPose,
+          focusNormY: chromeTopRatio + evaluatedPose.focusNormY * (1 - chromeTopRatio),
+        }
+      : evaluatedPose;
 
-  const result = renderCinematicPlane(ctx, pageCanvas, adjustedCamera, camera3d, project.style.padding);
+  const result = renderCinematicPlane(
+    ctx,
+    pageCanvas,
+    adjustedCamera,
+    camera3d,
+    project.style.padding,
+    adjustedPose
+  );
   if (!result) return null;
 
   const { quad, uvRect } = result;
@@ -820,29 +862,38 @@ export function renderProjectFrame(
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
-  // Background layer: gradient / built-in wallpaper / custom image + blur + dim
-  drawCanvasBackground(ctx, style, outWidth, outHeight);
-
   const camera3d = style.camera3d;
   if (camera3d?.enabled) {
-    const meta3d = renderCinematicFrame(
-      ctx,
-      source,
-      project,
-      sourceMs,
-      events,
+    const evaluatedPose = evaluateCinematicCamera({
+      style: camera3d,
+      zooms: project.zooms,
       cursorTrack,
-      contentRect,
-      camera,
-      camera3d,
-      sessionUrl
-    );
-    if (meta3d) {
-      drawCaptionsAndWatermark(ctx, project, sourceMs, outWidth, outHeight);
-      ctx.restore();
-      return meta3d;
+      sourceMs,
+      sourceDurationMs: project.sourceDurationMs,
+    });
+    // 当处于平面状态（blend <= 0.002）时直接跳过 WebGL，走高速高清 2D 管线
+    if (!evaluatedPose.isFlat) {
+      drawCanvasBackground(ctx, style, outWidth, outHeight);
+      const meta3d = renderCinematicFrame(
+        ctx,
+        source,
+        project,
+        sourceMs,
+        events,
+        cursorTrack,
+        contentRect,
+        camera,
+        camera3d,
+        evaluatedPose,
+        sessionUrl
+      );
+      if (meta3d) {
+        drawCaptionsAndWatermark(ctx, project, sourceMs, outWidth, outHeight);
+        ctx.restore();
+        return meta3d;
+      }
+      // Fall back silently to 2D pipeline if WebGL2 unavailable
     }
-    // Fall back silently to 2D pipeline if WebGL2 unavailable
   }
 
   const maxW = Math.max(10, outWidth - padding * 2);
@@ -871,8 +922,79 @@ export function renderProjectFrame(
   const destY = winY + chromeBarH;
   const cornerRadius = padding > 0 || chromeEnabled ? Math.max(0, style.borderRadius) : 0;
 
-  // Drop shadow behind window frame
-  drawWindowShadow(ctx, winX, winY, winW, winH, cornerRadius, padding, style.shadow);
+  // 1-slot offscreen cache for static 2D backdrop + shadow + macOS chrome bar (avoids per-frame shadowBlur)
+  const displayUrl = chromeEnabled && chrome ? extractDisplayUrl(chrome.urlText, sessionUrl) : '';
+  const bg = style.background;
+  const bgImgLoaded =
+    bg?.type === 'wallpaper' && bg.wallpaperId
+      ? Boolean(getCachedImage(wallpaperCacheKey(bg.wallpaperId)))
+      : bg?.type === 'custom-image' && bg.customImageKey
+        ? Boolean(getCachedImage(brandAssetCacheKey(bg.customImageKey)))
+        : true;
+  const nextStaticKey = [
+    outWidth,
+    outHeight,
+    style.backgroundGradient.join(','),
+    bg?.type ?? 'gradient',
+    bg?.wallpaperId ?? '',
+    bg?.customImageKey ?? '',
+    bg?.blurPx ?? 0,
+    bg?.dimOpacity ?? 0,
+    bgImgLoaded ? '1' : '0',
+    padding,
+    cornerRadius,
+    Math.round(winX),
+    Math.round(winY),
+    Math.round(winW),
+    Math.round(winH),
+    chromeEnabled
+      ? `${chrome?.theme}|${chrome?.showTrafficLights}|${chrome?.showAddressBar}|${displayUrl}|${chrome?.borderOpacity ?? 0.25}`
+      : 'nochrome',
+    style.shadow
+      ? `${style.shadow.enabled}|${style.shadow.blur}|${style.shadow.offsetY}|${style.shadow.opacity}|${style.shadow.spread}`
+      : 'defshadow',
+  ].join('#');
+
+  let drewFromStaticCache = false;
+  if (typeof document !== 'undefined') {
+    if (!static2dCanvas) {
+      static2dCanvas = document.createElement('canvas');
+    }
+    if (static2dCanvas.width !== outWidth || static2dCanvas.height !== outHeight) {
+      static2dCanvas.width = outWidth;
+      static2dCanvas.height = outHeight;
+      static2dCacheKey = '';
+    }
+    if (static2dCacheKey !== nextStaticKey) {
+      const sctx = static2dCanvas.getContext('2d');
+      if (sctx) {
+        sctx.clearRect(0, 0, outWidth, outHeight);
+        sctx.imageSmoothingEnabled = true;
+        sctx.imageSmoothingQuality = 'high';
+        drawCanvasBackground(sctx, style, outWidth, outHeight);
+        drawWindowShadow(sctx, winX, winY, winW, winH, cornerRadius, padding, style.shadow);
+        if (chromeEnabled && chrome && chromeBarH > 0) {
+          sctx.save();
+          if (cornerRadius > 0) {
+            drawRoundedRectPath(sctx, winX, winY, winW, winH, cornerRadius);
+            sctx.clip();
+          }
+          drawWindowChromeBar(sctx, winX, winY, winW, chromeBarH, chrome, displayUrl);
+          sctx.restore();
+        }
+        static2dCacheKey = nextStaticKey;
+      }
+    }
+    if (static2dCacheKey === nextStaticKey) {
+      ctx.drawImage(static2dCanvas, 0, 0);
+      drewFromStaticCache = true;
+    }
+  }
+
+  if (!drewFromStaticCache) {
+    drawCanvasBackground(ctx, style, outWidth, outHeight);
+    drawWindowShadow(ctx, winX, winY, winW, winH, cornerRadius, padding, style.shadow);
+  }
 
   // Clip entire window (chrome bar + video viewport) to rounded rect
   ctx.save();
@@ -881,16 +1003,8 @@ export function renderProjectFrame(
     ctx.clip();
   }
 
-  if (chromeEnabled && chrome && chromeBarH > 0) {
-    drawWindowChromeBar(
-      ctx,
-      winX,
-      winY,
-      winW,
-      chromeBarH,
-      chrome,
-      extractDisplayUrl(chrome.urlText, sessionUrl)
-    );
+  if (!drewFromStaticCache && chromeEnabled && chrome && chromeBarH > 0) {
+    drawWindowChromeBar(ctx, winX, winY, winW, chromeBarH, chrome, displayUrl);
   }
 
   // Draw cropped & zoomed video inside viewport (below chrome bar)

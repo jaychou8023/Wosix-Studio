@@ -1,8 +1,8 @@
 <div align="center">
 
-![Wosix Studio 2.0 Hero Banner](./assets/wosix-promo-hero.png)
+![Wosix Studio 2.2.2 Hero Banner](./assets/wosix-promo-hero.png)
 
-# Wosix Studio 2.2
+# Wosix Studio 2.2.2
 
 [简体中文](./README.md) | **English** | [日本語](./README.ja.md) | [한국어](./README.ko.md)
 
@@ -22,14 +22,14 @@
 
 ---
 
-## Why Wosix Studio 2.0?
+## Why Wosix Studio 2.2.2?
 
 Recording polished web product demos usually suffers from three major pain points:
 1. **Plain screen recordings feel flat**: No dynamic focus zoom, no cursor trail, no captions—just raw footage.
 2. **Commercial tools are closed**: Screen Studio / FocuSee are paid, closed-source, and lack native AI Agent control protocols.
 3. **AI browser actions are too fast for humans**: Instant clicks and form fills are hard to follow, with no post-production editing, privacy masking, or narration.
 
-**Wosix Studio 2.0** is built for **Human + AI Agent collaboration**:
+**Wosix Studio 2.2.2** is built for **Human + AI Agent collaboration**:
 - Zero external runtime dependencies (**recommended on Ego Browser**, fully compatible with Chrome).
 - Combines **CapCut/Screen-Studio-grade non-destructive multi-track editing** with full programmatic APIs (`window.__EGO_RECORDER__` & `window.__EGO_STUDIO__`).
 
@@ -37,13 +37,13 @@ Recording polished web product demos usually suffers from three major pain point
 
 ## Live UI Preview
 
-![Wosix Studio 2.0 Live UI](./assets/wosix-studio-real-ui.jpg)
+![Wosix Studio 2.2.2 Live UI](./assets/wosix-studio-real-ui.jpg)
 
 ---
 
 ## Core Features
 
-![Wosix Studio 2.0 Core Features](./assets/wosix-promo-features.png)
+![Wosix Studio 2.2.2 Core Features](./assets/wosix-promo-features.png)
 
 | Module | Highlights |
 | --- | --- |
@@ -72,6 +72,20 @@ npm run build
 ---
 
 ## Changelog
+
+### v2.2.2 (2026-12-25)
+- **Caption & Voiceover-Aware Idle Detection**: `detectIdleSpans` now protects active captions, mapped voiceover audio spans (including `holdEndMs`), and zoom segments within surviving clips (`3.0s` default threshold), eliminating false full-timeline red highlights on narrated demos.
+- **End-to-End Visual Sharpness**: StageCanvas preview dynamically scales up to `1920px` on Retina displays (paused) / `1440px` during playback; WebGL2 3D enables `Mipmap + EXT_texture_filter_anisotropic` and a sharper DoF focus deadzone; recording and export enforce resolution-aware bitrate floors (`1080p >= 14 Mbps`, `2K >= 22 Mbps`).
+- **False-Positive-Free Recording Health**: Added `armedWindowId` same-window isolation for `TAB_BACKGROUND_DURING_REC`, upgraded frame sampling to `32×18` with local block peak diff, and combined multi-page/interaction signals so slow-paced narrated demos pass cleanly.
+- **Set as Cover Page**: Capture the current frame or upload a custom cover (`poster-frame` 300ms default or `intro-backdrop` mode, optional title overlay, instant media library thumbnail update, standalone PNG download, and `window.__EGO_STUDIO__.setCover()`).
+- **3–5x Faster WebCodecs Export**: Safe `2.5x–4.0x` adaptive decode rate with single-seek resync, zero-redraw freeze-frame (`holdEndMs` / cover) reuse, 1-slot static 2D backdrop/shadow/chrome cache, `encoder.ondequeue` backpressure, plus `24 / 30 / 60 fps` selector and live ETA display.
+- **Dynamic 3D Cinematic Camera & Inspector 3-Tab Overhaul**: Added deterministic `cinematic-choreographer` engine with smooth 2D↔3D `zoom-triggered` transitions (seamless framing bridge with zero size pop), 6-shot seeded random variety (anti-repeat + composition bias + shuffle button + per-zoom `shotId`), hybrid depth + radial cursor-tracking DoF shader (`auto-cursor`), and reorganized the right Inspector into `Canvas | 3D Camera | Motion & Cursor`.
+
+### v2.2.1 (2026-12-25)
+- **Zero Aspect Distortion & Default `16:9` Canvas**: Switched `offscreen` capture to strict aspect-preserving `contain` rendering so mid-recording window resizes never squash frames; updated default project canvas aspect ratio to `16:9` (`1920×1080`).
+- **Frame-Accurate Export & Voiceover Auto-Pacing**: Replaced hidden `display: none` preview `<video>` with an offscreen visible element and isolated export decoding on a detached temporary `<video>` with deterministic seek recovery; added `VideoClip.holdEndMs` freeze-frame extension and `voiceover-sync` pacing so narration stays 100% synced with zero audio truncation.
+- **Clean Natural Captions & Overlap Prevention**: `autoGenerateCaptions` now preserves manual narration captions, excludes `marker` events, and removes mechanical `"步骤 N："` prefixes; renderer draws at most one priority caption per slot (`top` / `bottom`).
+- **Recording Health Diagnostics, Async TTS & Stability**: Added frame motion sampling & Studio health warning banner, same-tab cross-origin tracking, non-blocking `startVoiceoverJob / getVoiceoverJobStatus`, scrollable 5-track timeline, `Map`-based voice lookup fix, and `StudioErrorBoundary`.
 
 ### v2.2.0 (2026-12-25)
 - **Brand Packaging & Presets**: Added 4 built-in Brand Presets (`SaaS Dark`, `Aurora Keynote`, `Executive Green`, `Clean Light`) plus 1-click custom preset saving/reuse across sessions.

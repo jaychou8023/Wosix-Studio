@@ -10,7 +10,7 @@ import type {
   StopResult,
 } from '../shared/types';
 
-const PROTOCOL_VERSION = '1.0.0';
+const PROTOCOL_VERSION = '2.2.2';
 const SOURCE_MAIN = 'EGO_RECORDER_MAIN';
 const SOURCE_BRIDGE = 'EGO_RECORDER_BRIDGE';
 
@@ -75,18 +75,18 @@ function callBridge<T>(action: string, payload?: unknown, timeoutMs = 30000): Pr
 }
 
 const HELP_SCHEMA: RecorderHelpSchema = {
-  name: 'Wosix Studio 2.0',
+  name: 'Wosix Studio 2.2.2',
   version: PROTOCOL_VERSION,
   description:
-    'AI-friendly Web demo recorder with Screen Studio spring zoom, auto interaction tracking, and headless video/GIF export.',
+    'AI-friendly Web demo recorder with Screen Studio spring zoom, auto interaction tracking, health diagnostics, and headless video/GIF export.',
   methods: {
     'help()': 'Return self-describing protocol schema and hints.',
-    'getStatus()': 'Return current recorder state (idle | armed | recording | paused | processing), config, and sessionId.',
+    'getStatus()': 'Return recorder state (idle | armed | recording | paused | processing), armedTabUrl, isArmedTabActive, visitedUrls, config, and sessionId.',
     'configure(partial)': 'Update recording resolution, fps, bitrateMbps, zoom factors, springPreset, captions, etc.',
-    'start(options?)': 'Start recording the current armed tab. Returns hint ARM_REQUIRED_OR_USE_CDP_FALLBACK if not armed.',
+    'start(options?)': 'Start recording the current armed tab (auto-focuses armed tab). Requires armed === true.',
     'pause()': 'Pause active recording.',
     'resume()': 'Resume paused recording.',
-    'stop({ openStudio? })': 'Stop recording, persist video + timeline to IndexedDB, and optionally open Studio.',
+    'stop({ openStudio? })': 'Stop recording, persist video + timeline + health diagnostics to IndexedDB, and optionally open Studio.',
     'focus(selectorOrPoint, opts?)': 'Smoothly spring-zoom to a CSS selector or {x, y} viewport coordinates.',
     'resetZoom()': 'Smoothly return camera to 1.0x full viewport.',
     'caption(text, durationMs?)': 'Show a bottom step caption overlay in the recorded video.',
@@ -94,11 +94,11 @@ const HELP_SCHEMA: RecorderHelpSchema = {
     'getTimeline()': 'Return all captured interaction events and markers for the active/last session.',
     'exportVideo(filename?)': 'Download the recorded MP4/WebM video.',
     'exportGif(options?)': 'Encode and download a palette-optimized GIF (range or cherry-picked frames) in background Worker.',
-    'openStudio(sessionId?)': 'Open the visual Studio editor for trimming and Cherry-Pick GIF creation.',
+    'openStudio(sessionId?)': 'Open the visual Studio editor for trimming, packaging, voiceover, and export.',
   },
   hints: {
     ARM_REQUIRED_OR_USE_CDP_FALLBACK:
-      'Chrome MV3 requires one user gesture (click extension icon / Alt+Shift+R) to arm tabCapture. Either arm once, or use ai-bridge/ego-recorder-helper.mjs CDP Screencast fallback.',
+      'Chrome MV3 requires one user gesture (click extension icon "开启 AI 待命" / Alt+Shift+R) on the target tab to arm tabCapture.',
   },
 };
 

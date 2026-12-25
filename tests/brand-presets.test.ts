@@ -15,7 +15,7 @@ import {
 describe('Brand Presets & Packaging Style', () => {
   it('keeps default CanvasStyle backward-compatible with minimal gradient', () => {
     const style = createDefaultCanvasStyle();
-    expect(style.aspectRatio).toBe('auto');
+    expect(style.aspectRatio).toBe('16:9');
     expect(style.backgroundGradient).toEqual(['#0f172a', '#1e1b4b']);
     expect(style.background).toBeUndefined();
     expect(style.windowChrome).toBeUndefined();
@@ -110,15 +110,16 @@ describe('Brand Presets & Packaging Style', () => {
     expect(applied.activePresetId).toBe(custom.id);
   });
 
-  it('computes getProjectTiming accurately across intro/outro combinations', () => {
+  it('computes getProjectTiming accurately across cover/intro/outro combinations', () => {
     const project = createInitialEditProject({
       sessionId: 'sess_test',
       durationMs: 10_000,
       events: [],
     });
 
-    // Neither intro nor outro enabled
+    // Neither cover, intro, nor outro enabled
     expect(getProjectTiming(project)).toEqual({
+      coverMs: 0,
       introMs: 0,
       mainMs: 10_000,
       outroMs: 0,
@@ -139,18 +140,26 @@ describe('Brand Presets & Packaging Style', () => {
       },
     };
     expect(getProjectTiming(withIntro)).toEqual({
+      coverMs: 0,
       introMs: 2200,
       mainMs: 10_000,
       outroMs: 0,
       totalMs: 12_200,
     });
 
-    // Both intro & outro enabled + 2x speed clip
-    const withBoth = {
+    // Poster-frame cover enabled (300ms) + intro + outro + 2x speed clip
+    const withAll = {
       ...withIntro,
       clips: [{ id: 'c0', sourceStartMs: 0, sourceEndMs: 10_000, speed: 2 }],
       style: {
         ...withIntro.style,
+        cover: {
+          enabled: true,
+          mode: 'poster-frame' as const,
+          durationMs: 300,
+          imageAssetKey: 'cover_test',
+          showTitleOverlay: false,
+        },
         outroCard: {
           enabled: true,
           durationMs: 2800,
@@ -160,11 +169,29 @@ describe('Brand Presets & Packaging Style', () => {
         },
       },
     };
-    expect(getProjectTiming(withBoth)).toEqual({
+    expect(getProjectTiming(withAll)).toEqual({
+      coverMs: 300,
       introMs: 2200,
       mainMs: 5_000,
       outroMs: 2800,
-      totalMs: 10_000,
+      totalMs: 10_300,
     });
+
+    // Intro-backdrop cover does not add coverMs
+    const withBackdropCover = {
+      ...withAll,
+      style: {
+        ...withAll.style,
+        cover: {
+          enabled: true,
+          mode: 'intro-backdrop' as const,
+          durationMs: 300,
+          imageAssetKey: 'cover_test',
+          showTitleOverlay: false,
+        },
+      },
+    };
+    expect(getProjectTiming(withBackdropCover).coverMs).toBe(0);
+    expect(getProjectTiming(withBackdropCover).totalMs).toBe(10_000);
   });
 });

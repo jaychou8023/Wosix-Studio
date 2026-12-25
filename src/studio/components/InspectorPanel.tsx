@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { ArrowLeft, ImagePlus, RotateCcw } from 'lucide-react';
 import { invalidateBrandAsset, preloadBrandAsset } from '../../core/asset-cache';
+import { CINEMATIC_SHOT_LABELS } from '../../core/cinematic-choreographer';
 import { saveBrandAsset } from '../../core/storage';
 import {
   BUILTIN_WALLPAPERS,
@@ -12,9 +13,12 @@ import {
   AspectRatioPreset,
   BackgroundStyle,
   BackgroundType,
+  Camera3DFocusMode,
   Camera3DPreset,
   Camera3DStyle,
+  Camera3DTransitionMode,
   CanvasStyle,
+  CinematicShotId,
   createDefaultBackgroundStyle,
   createDefaultCamera3DStyle,
   createDefaultIntroCardStyle,
@@ -45,7 +49,7 @@ const GRADIENT_PRESETS: Array<{ name: string; value: [string, string] }> = [
   { name: '暖橙暗夜', value: ['#31102f', '#9a3412'] },
 ];
 
-type InspectorTab = 'canvas' | 'motion' | 'cursor';
+type InspectorTab = 'canvas' | 'camera3d' | 'motion-cursor';
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
   project,
@@ -235,6 +239,36 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
                     <option value="slow">Slow 舒缓</option>
                     <option value="smooth">Smooth 丝滑</option>
                     <option value="snappy">Snappy 敏捷</option>
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label>3D 运镜机位</label>
+                  <select
+                    value={selectedZoom.shotId ?? 'auto'}
+                    onChange={(e) =>
+                      onUpdateProject(
+                        (prev) => ({
+                          ...prev,
+                          zooms: prev.zooms.map((z) =>
+                            z.id === selectedZoom.id
+                              ? {
+                                  ...z,
+                                  shotId: e.target.value as CinematicShotId,
+                                  aiGenerated: false,
+                                }
+                              : z
+                          ),
+                        }),
+                        '调整单段 3D 运镜机位'
+                      )
+                    }
+                  >
+                    {(Object.keys(CINEMATIC_SHOT_LABELS) as CinematicShotId[]).map((sid) => (
+                      <option key={sid} value={sid}>
+                        {CINEMATIC_SHOT_LABELS[sid]}
+                      </option>
+                    ))}
                   </select>
                 </div>
 
@@ -441,13 +475,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
         </>
       ) : (
         <>
-          {/* 3-Segment Inspector Tabs: 画布 / 动效 / 光标 */}
+          {/* 3-Segment Inspector Tabs: 画布 / 3D镜头 / 动效·光标 */}
           <div className="studio-inspector-tabs">
             {(
               [
                 { id: 'canvas', label: '画布' },
-                { id: 'motion', label: '动效' },
-                { id: 'cursor', label: '光标' },
+                { id: 'camera3d', label: '3D镜头' },
+                { id: 'motion-cursor', label: '动效·光标' },
               ] as Array<{ id: InspectorTab; label: string }>
             ).map((t) => (
               <button
@@ -1229,194 +1263,313 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
                   )}
                 </div>
 
-                {/* 3D Cinematic Camera Section */}
-                {(() => {
-                  const cam3d = project.style.camera3d ?? createDefaultCamera3DStyle();
-                  const updateCam3d = (patch: Partial<Camera3DStyle>, label = '调整 3D 电影镜头') =>
-                    updateStyle({ camera3d: { ...cam3d, ...patch } }, label);
-                  const presets: Array<{ id: Camera3DPreset; label: string }> = [
-                    { id: 'off', label: '关闭' },
-                    { id: 'tilt-left', label: '左侧斜拍' },
-                    { id: 'tilt-right', label: '右侧斜拍' },
-                    { id: 'cinematic-follow', label: '电影跟拍（推荐）' },
-                  ];
-                  return (
-                    <div
-                      style={{
-                        marginTop: 8,
-                        paddingTop: 12,
-                        borderTop: '1px solid var(--border-hairline)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 10,
-                      }}
-                    >
-                      <div className="between">
-                        <strong style={{ fontSize: 12.5 }}>3D 电影镜头</strong>
-                        <button
-                          type="button"
-                          className={`studio-switch ${cam3d.enabled ? 'on' : ''}`}
-                          onClick={() => updateCam3d({ enabled: !cam3d.enabled })}
-                        />
-                      </div>
-
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 5 }}>
-                        {presets.map((p) => {
-                          const active =
-                            p.id === 'off' ? !cam3d.enabled : cam3d.enabled && cam3d.preset === p.id;
-                          return (
-                            <button
-                              key={p.id}
-                              type="button"
-                              style={{
-                                padding: '6px 6px',
-                                fontSize: 11.5,
-                                background: active ? 'var(--accent-gradient)' : 'var(--bg-elevated)',
-                                borderColor: active ? 'transparent' : 'var(--border-hairline)',
-                                color: active ? '#fff' : 'var(--text-secondary)',
-                              }}
-                              onClick={() =>
-                                updateStyle(
-                                  { camera3d: applyCamera3DPreset(p.id, cam3d) },
-                                  '调整 3D 电影镜头'
-                                )
-                              }
-                            >
-                              {p.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      {cam3d.enabled && (
-                        <>
-                          <div className="field">
-                            <label>俯仰角 X</label>
-                            <div className="studio-slider-row">
-                              <input
-                                type="range"
-                                className="studio-range"
-                                min={-20}
-                                max={20}
-                                step={1}
-                                value={cam3d.rotateX}
-                                onChange={(e) => updateCam3d({ rotateX: Number(e.target.value) })}
-                              />
-                              <span className="studio-value-pill">{cam3d.rotateX}°</span>
-                            </div>
-                          </div>
-
-                          <div className="field">
-                            <label>偏航角 Y</label>
-                            <div className="studio-slider-row">
-                              <input
-                                type="range"
-                                className="studio-range"
-                                min={-25}
-                                max={25}
-                                step={1}
-                                value={cam3d.rotateY}
-                                onChange={(e) => updateCam3d({ rotateY: Number(e.target.value) })}
-                              />
-                              <span className="studio-value-pill">{cam3d.rotateY}°</span>
-                            </div>
-                          </div>
-
-                          <div className="field">
-                            <label>滚转角 Z</label>
-                            <div className="studio-slider-row">
-                              <input
-                                type="range"
-                                className="studio-range"
-                                min={-12}
-                                max={12}
-                                step={1}
-                                value={cam3d.rotateZ}
-                                onChange={(e) => updateCam3d({ rotateZ: Number(e.target.value) })}
-                              />
-                              <span className="studio-value-pill">{cam3d.rotateZ}°</span>
-                            </div>
-                          </div>
-
-                          <div className="field">
-                            <label>透视强度</label>
-                            <div className="studio-slider-row">
-                              <input
-                                type="range"
-                                className="studio-range"
-                                min={30}
-                                max={65}
-                                step={1}
-                                value={cam3d.perspective}
-                                onChange={(e) => updateCam3d({ perspective: Number(e.target.value) })}
-                              />
-                              <span className="studio-value-pill">{cam3d.perspective}°</span>
-                            </div>
-                          </div>
-
-                          <div className="field">
-                            <label>景深虚化</label>
-                            <div className="studio-slider-row">
-                              <input
-                                type="range"
-                                className="studio-range"
-                                min={0}
-                                max={1}
-                                step={0.05}
-                                value={cam3d.dofStrength}
-                                onChange={(e) => updateCam3d({ dofStrength: Number(e.target.value) })}
-                              />
-                              <span className="studio-value-pill">
-                                {Math.round(cam3d.dofStrength * 100)}%
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="field">
-                            <label>暗角</label>
-                            <div className="studio-slider-row">
-                              <input
-                                type="range"
-                                className="studio-range"
-                                min={0}
-                                max={1}
-                                step={0.05}
-                                value={cam3d.vignette}
-                                onChange={(e) => updateCam3d({ vignette: Number(e.target.value) })}
-                              />
-                              <span className="studio-value-pill">
-                                {Math.round(cam3d.vignette * 100)}%
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="between">
-                            <span style={{ fontSize: 12.5 }}>铺满画布（Full-bleed）</span>
-                            <button
-                              type="button"
-                              className={`studio-switch ${cam3d.fullBleed ? 'on' : ''}`}
-                              onClick={() => updateCam3d({ fullBleed: !cam3d.fullBleed })}
-                            />
-                          </div>
-
-                          <div className="between">
-                            <span style={{ fontSize: 12.5 }}>焦点动态跟随</span>
-                            <button
-                              type="button"
-                              className={`studio-switch ${cam3d.dynamicFollow ? 'on' : ''}`}
-                              onClick={() => updateCam3d({ dynamicFollow: !cam3d.dynamicFollow })}
-                            />
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  );
-                })()}
               </>
             )}
 
-            {tab === 'motion' && (
-              <>
+            {tab === 'camera3d' && (() => {
+              const cam3d = project.style.camera3d ?? createDefaultCamera3DStyle();
+              const updateCam3d = (patch: Partial<Camera3DStyle>, label = '调整 3D 电影镜头') =>
+                updateStyle({ camera3d: { ...cam3d, ...patch } }, label);
+              const presets: Array<{ id: Camera3DPreset; label: string }> = [
+                { id: 'off', label: '关闭' },
+                { id: 'tilt-left', label: '左侧斜拍' },
+                { id: 'tilt-right', label: '右侧斜拍' },
+                { id: 'cinematic-follow', label: '电影跟拍（推荐）' },
+              ];
+              const transitionMode: Camera3DTransitionMode = cam3d.transitionMode ?? 'zoom-triggered';
+              const transitionMs = cam3d.transitionMs ?? 520;
+              const focusMode: Camera3DFocusMode = cam3d.focusMode ?? 'auto-cursor';
+              const motionVariety = cam3d.motionVariety ?? cam3d.preset === 'cinematic-follow';
+              return (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div className="between">
+                    <strong style={{ fontSize: 12.5 }}>3D 电影镜头</strong>
+                    <button
+                      type="button"
+                      className={`studio-switch ${cam3d.enabled ? 'on' : ''}`}
+                      onClick={() => updateCam3d({ enabled: !cam3d.enabled })}
+                    />
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 5 }}>
+                    {presets.map((p) => {
+                      const active =
+                        p.id === 'off' ? !cam3d.enabled : cam3d.enabled && cam3d.preset === p.id;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          style={{
+                            padding: '6px 6px',
+                            fontSize: 11.5,
+                            background: active ? 'var(--accent-gradient)' : 'var(--bg-elevated)',
+                            borderColor: active ? 'transparent' : 'var(--border-hairline)',
+                            color: active ? '#fff' : 'var(--text-secondary)',
+                          }}
+                          onClick={() =>
+                            updateStyle(
+                              { camera3d: applyCamera3DPreset(p.id, cam3d) },
+                              '调整 3D 电影镜头'
+                            )
+                          }
+                        >
+                          {p.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {cam3d.enabled && (
+                    <>
+                      <div className="field">
+                        <label>3D 触发与过渡模式</label>
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5 }}>
+                          {(
+                            [
+                              { id: 'zoom-triggered', label: '聚焦推入 3D（推荐）' },
+                              { id: 'always-3d', label: '全程 3D（含入画）' },
+                            ] as Array<{ id: Camera3DTransitionMode; label: string }>
+                          ).map((m) => {
+                            const active = transitionMode === m.id;
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                style={{
+                                  padding: '5px 4px',
+                                  fontSize: 11,
+                                  background: active ? 'var(--accent-gradient)' : 'var(--bg-elevated)',
+                                  borderColor: active ? 'transparent' : 'var(--border-hairline)',
+                                  color: active ? '#fff' : 'var(--text-secondary)',
+                                }}
+                                onClick={() => updateCam3d({ transitionMode: m.id }, `3D 过渡：${m.label}`)}
+                              >
+                                {m.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="field">
+                        <label>平面↔3D 过渡时长</label>
+                        <div className="studio-slider-row">
+                          <input
+                            type="range"
+                            className="studio-range"
+                            min={250}
+                            max={1200}
+                            step={20}
+                            value={transitionMs}
+                            onChange={(e) => updateCam3d({ transitionMs: Number(e.target.value) })}
+                          />
+                          <span className="studio-value-pill">{transitionMs}ms</span>
+                        </div>
+                      </div>
+
+                      <div className="field">
+                        <label>景深焦点追踪</label>
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 4 }}>
+                          {(
+                            [
+                              { id: 'auto-cursor', label: '聚焦+鼠标' },
+                              { id: 'zoom-only', label: '仅聚焦点' },
+                              { id: 'center', label: '画面中心' },
+                            ] as Array<{ id: Camera3DFocusMode; label: string }>
+                          ).map((fm) => {
+                            const active = focusMode === fm.id;
+                            return (
+                              <button
+                                key={fm.id}
+                                type="button"
+                                style={{
+                                  padding: '5px 2px',
+                                  fontSize: 10.5,
+                                  background: active ? 'var(--accent-gradient)' : 'var(--bg-elevated)',
+                                  borderColor: active ? 'transparent' : 'var(--border-hairline)',
+                                  color: active ? '#fff' : 'var(--text-secondary)',
+                                }}
+                                onClick={() => updateCam3d({ focusMode: fm.id }, `景深追焦：${fm.label}`)}
+                              >
+                                {fm.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="between">
+                        <span style={{ fontSize: 12.5 }}>多机位随机跟拍</span>
+                        <button
+                          type="button"
+                          className={`studio-switch ${motionVariety ? 'on' : ''}`}
+                          onClick={() => updateCam3d({ motionVariety: !motionVariety }, '切换多机位随机跟拍')}
+                        />
+                      </div>
+
+                      {motionVariety && (
+                        <button
+                          type="button"
+                          className="studio-icon-btn"
+                          style={{
+                            width: '100%',
+                            justifyContent: 'center',
+                            padding: '6px 8px',
+                            fontSize: 11.5,
+                            background: 'var(--bg-elevated)',
+                            border: '1px solid var(--border-hover)',
+                          }}
+                          onClick={() => {
+                            const nextSeed = ((((cam3d.motionSeed ?? 42) * 1664525 + 1013904223) >>> 0) % 99991) + 1;
+                            updateCam3d({ motionSeed: nextSeed }, '换一批 3D 机位角度');
+                          }}
+                        >
+                          🎲 换一批机位角度
+                        </button>
+                      )}
+
+                      <div
+                        style={{
+                          marginTop: 2,
+                          paddingTop: 10,
+                          borderTop: '1px solid var(--border-hairline)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 9,
+                        }}
+                      >
+                        {motionVariety && (
+                          <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.5 }}>
+                            多机位模式下每段聚焦自动切换不同角度；下方角度滑块用于全程 3D 基准姿态。
+                          </div>
+                        )}
+                        <div className="field">
+                          <label>俯仰角 X</label>
+                          <div className="studio-slider-row">
+                            <input
+                              type="range"
+                              className="studio-range"
+                              min={-20}
+                              max={20}
+                              step={1}
+                              value={cam3d.rotateX}
+                              onChange={(e) => updateCam3d({ rotateX: Number(e.target.value) })}
+                            />
+                            <span className="studio-value-pill">{cam3d.rotateX}°</span>
+                          </div>
+                        </div>
+
+                        <div className="field">
+                          <label>偏航角 Y</label>
+                          <div className="studio-slider-row">
+                            <input
+                              type="range"
+                              className="studio-range"
+                              min={-25}
+                              max={25}
+                              step={1}
+                              value={cam3d.rotateY}
+                              onChange={(e) => updateCam3d({ rotateY: Number(e.target.value) })}
+                            />
+                            <span className="studio-value-pill">{cam3d.rotateY}°</span>
+                          </div>
+                        </div>
+
+                        <div className="field">
+                          <label>滚转角 Z</label>
+                          <div className="studio-slider-row">
+                            <input
+                              type="range"
+                              className="studio-range"
+                              min={-12}
+                              max={12}
+                              step={1}
+                              value={cam3d.rotateZ}
+                              onChange={(e) => updateCam3d({ rotateZ: Number(e.target.value) })}
+                            />
+                            <span className="studio-value-pill">{cam3d.rotateZ}°</span>
+                          </div>
+                        </div>
+
+                        <div className="field">
+                          <label>透视强度</label>
+                          <div className="studio-slider-row">
+                            <input
+                              type="range"
+                              className="studio-range"
+                              min={30}
+                              max={65}
+                              step={1}
+                              value={cam3d.perspective}
+                              onChange={(e) => updateCam3d({ perspective: Number(e.target.value) })}
+                            />
+                            <span className="studio-value-pill">{cam3d.perspective}°</span>
+                          </div>
+                        </div>
+
+                        <div className="field">
+                          <label>景深虚化</label>
+                          <div className="studio-slider-row">
+                            <input
+                              type="range"
+                              className="studio-range"
+                              min={0}
+                              max={1}
+                              step={0.05}
+                              value={cam3d.dofStrength}
+                              onChange={(e) => updateCam3d({ dofStrength: Number(e.target.value) })}
+                            />
+                            <span className="studio-value-pill">
+                              {Math.round(cam3d.dofStrength * 100)}%
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="field">
+                          <label>暗角</label>
+                          <div className="studio-slider-row">
+                            <input
+                              type="range"
+                              className="studio-range"
+                              min={0}
+                              max={1}
+                              step={0.05}
+                              value={cam3d.vignette}
+                              onChange={(e) => updateCam3d({ vignette: Number(e.target.value) })}
+                            />
+                            <span className="studio-value-pill">
+                              {Math.round(cam3d.vignette * 100)}%
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="between">
+                          <span style={{ fontSize: 12.5 }}>铺满画布（Full-bleed）</span>
+                          <button
+                            type="button"
+                            className={`studio-switch ${cam3d.fullBleed ? 'on' : ''}`}
+                            onClick={() => updateCam3d({ fullBleed: !cam3d.fullBleed })}
+                          />
+                        </div>
+
+                        <div className="between">
+                          <span style={{ fontSize: 12.5 }}>焦点动态跟随</span>
+                          <button
+                            type="button"
+                            className={`studio-switch ${cam3d.dynamicFollow ? 'on' : ''}`}
+                            onClick={() => updateCam3d({ dynamicFollow: !cam3d.dynamicFollow })}
+                          />
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })()}
+
+            {tab === 'motion-cursor' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <strong style={{ fontSize: 12.5 }}>交互动效</strong>
                 <div className="between">
                   <span style={{ fontSize: 12.5 }}>点击扩散波纹</span>
                   <button
@@ -1434,47 +1587,55 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
                   />
                 </div>
                 <div style={{ fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.6 }}>
-                  选中底部「智能镜头」轨道上的紫色色块，即可精细调整单段缩放倍率与弹簧曲线。
+                  选中底部「智能镜头」轨道上的紫色色块，即可精细调整单段缩放倍率、弹簧曲线与 3D 运镜机位。
                 </div>
-              </>
-            )}
 
-            {tab === 'cursor' && (
-              <>
-                <div className="between">
-                  <span style={{ fontSize: 12.5 }}>高清矢量光标</span>
-                  <button
-                    type="button"
-                    className={`studio-switch ${project.style.showCursor ? 'on' : ''}`}
-                    onClick={() => updateStyle({ showCursor: !project.style.showCursor })}
-                  />
-                </div>
-                <div className="between">
-                  <span style={{ fontSize: 12.5 }}>平滑移动轨迹</span>
-                  <button
-                    type="button"
-                    className={`studio-switch ${project.style.showCursorTrail ? 'on' : ''}`}
-                    onClick={() => updateStyle({ showCursorTrail: !project.style.showCursorTrail })}
-                  />
-                </div>
-                <div className="field">
-                  <label>光标大小</label>
-                  <div className="studio-slider-row">
-                    <input
-                      type="range"
-                      className="studio-range"
-                      min={0.7}
-                      max={1.8}
-                      step={0.1}
-                      value={project.style.cursorScale || 1.0}
-                      onChange={(e) => updateStyle({ cursorScale: Number(e.target.value) })}
+                <div
+                  style={{
+                    marginTop: 4,
+                    paddingTop: 12,
+                    borderTop: '1px solid var(--border-hairline)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                  }}
+                >
+                  <strong style={{ fontSize: 12.5 }}>光标样式</strong>
+                  <div className="between">
+                    <span style={{ fontSize: 12.5 }}>高清矢量光标</span>
+                    <button
+                      type="button"
+                      className={`studio-switch ${project.style.showCursor ? 'on' : ''}`}
+                      onClick={() => updateStyle({ showCursor: !project.style.showCursor })}
                     />
-                    <span className="studio-value-pill">
-                      {(project.style.cursorScale || 1.0).toFixed(1)}x
-                    </span>
+                  </div>
+                  <div className="between">
+                    <span style={{ fontSize: 12.5 }}>平滑移动轨迹</span>
+                    <button
+                      type="button"
+                      className={`studio-switch ${project.style.showCursorTrail ? 'on' : ''}`}
+                      onClick={() => updateStyle({ showCursorTrail: !project.style.showCursorTrail })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>光标大小</label>
+                    <div className="studio-slider-row">
+                      <input
+                        type="range"
+                        className="studio-range"
+                        min={0.7}
+                        max={1.8}
+                        step={0.1}
+                        value={project.style.cursorScale || 1.0}
+                        onChange={(e) => updateStyle({ cursorScale: Number(e.target.value) })}
+                      />
+                      <span className="studio-value-pill">
+                        {(project.style.cursorScale || 1.0).toFixed(1)}x
+                      </span>
+                    </div>
                   </div>
                 </div>
-              </>
+              </div>
             )}
           </div>
         </>
